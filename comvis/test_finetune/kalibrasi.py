@@ -2,6 +2,7 @@ import os
 import sys
 import cv2
 import json
+from urllib.parse import urlsplit, urlunsplit, parse_qsl, urlencode
 
 # ===============================================================
 # KALIBRASI PERSPEKTIF untuk testvid_fixed.py
@@ -27,12 +28,23 @@ if len(sys.argv) <= 1 and not rtsp_url:
     print(f"[ERROR] Isi {RTSP_FILE} dengan URL RTSP, atau jalankan: python kalibrasi.py video.mp4")
     exit()
 source   = sys.argv[1] if len(sys.argv) > 1 else rtsp_url
+is_live  = source.lower().startswith(("rtsp://", "rtsps://", "http://", "https://"))
 
-cap = cv2.VideoCapture(source)
+if is_live:
+    # Sama dengan testvid_fixed.py: TCP, buang ?enableSrtp (tidak didukung FFmpeg), kredensial tidak dicetak
+    os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = "rtsp_transport;tcp"
+    p = urlsplit(source)
+    query = [(k, v) for k, v in parse_qsl(p.query, keep_blank_values=True) if k.lower() != "enablesrtp"]
+    cap = cv2.VideoCapture(urlunsplit(p._replace(query=urlencode(query))), cv2.CAP_FFMPEG,
+                           [cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, 10000, cv2.CAP_PROP_READ_TIMEOUT_MSEC, 5000])
+    nama_sumber = f"{p.scheme}://{p.netloc.rsplit('@', 1)[-1]}/***"
+else:
+    cap = cv2.VideoCapture(source)
+    nama_sumber = source
 ok, frame = cap.read()
 cap.release()
 if not ok:
-    print(f"[ERROR] Gagal mengambil frame dari {source}")
+    print(f"[ERROR] Gagal mengambil frame dari {nama_sumber}")
     exit()
 
 h, w = frame.shape[:2]

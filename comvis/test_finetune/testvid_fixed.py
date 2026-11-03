@@ -6,6 +6,7 @@ import queue
 import threading
 import time
 from collections import deque
+from urllib.parse import urlsplit, urlunsplit, parse_qsl, urlencode
 
 import numpy as np
 import torch
@@ -29,9 +30,14 @@ from ultralytics import YOLO
 # Tetap dari v7: device GPU eksplisit, bytetrack_fixed.yaml, pembaca RTSP di thread terpisah,
 # timestamp kamera (PTS).
 #
-# test_finetune: sama dengan test_nino (v8), tapi memakai yolo26m hasil fine-tuning dataset Roboflow
-# (best_e50.pt, class 0 mobil, 1 bus, 2 motor, 3 truk; tidak ada class person) + nama class di label box.
+# test_finetune: sama dengan test_nino (v8), tapi memakai yolo26m hasil fine-tuning + nama class di label box.
+# Model: comvis/best_teknik.pt (fine-tuning dataset lokasi Teknik, data_teknik.yaml, 27-10-2026).
+# Class sama dengan best_e50.pt: 0 mobil, 1 bus, 2 motor, 3 truk (tidak ada class person),
+# jadi kembali ke best_e50.pt cukup ganti MODEL_PATH.
 # Butuh ultralytics 8.4.188 (versi yang dipakai saat training di server).
+#
+# RTSP: URL di rtsp_url.txt (lihat rtsp_url.example.txt). Dibuka lewat FFmpeg dengan transport TCP,
+# timeout buka/baca, ?enableSrtp dibuang, dan sambung ulang otomatis kalau stream putus.
 #
 # Pemakaian: python testvid_fixed.py            → RTSP kamera
 #            python testvid_fixed.py video.mp4  → file video (untuk uji ulang)
@@ -78,15 +84,20 @@ print(f"[MQTT] Menyambung ke broker {MQTT_BROKER}:{MQTT_PORT}...")
 USE_GPU = torch.cuda.is_available()
 DEVICE  = 0 if USE_GPU else "cpu"
 IMGSZ   = 960 if USE_GPU else 640  # GPU kuat → input lebih besar → kendaraan jauh/kecil lebih terdeteksi
-MODEL_FILE = "best_e50.pt"  # yolo26m fine-tuning (runs/yolo26m_e50 di server)
+# yolo26m fine-tuning dataset Teknik, ada di folder comvis/ (satu tingkat di atas script ini).
+# Model lama: os.path.join(BASE_DIR, "best_e50.pt")
+MODEL_PATH = os.path.join(os.path.dirname(BASE_DIR), "best_teknik.pt")
 
 if USE_GPU:
     print(f"[CV] GPU aktif: {torch.cuda.get_device_name(0)}")
 else:
     print(f"[CV] PERINGATAN: torch {torch.__version__} tidak bisa memakai CUDA → YOLO berjalan di CPU!")
 
-print(f"[CV] Memuat model {MODEL_FILE}...")
-model = YOLO(os.path.join(BASE_DIR, MODEL_FILE))
+if not os.path.exists(MODEL_PATH):
+    print(f"[ERROR] Model tidak ditemukan: {MODEL_PATH}")
+    exit()
+print(f"[CV] Memuat model {os.path.basename(MODEL_PATH)}...")
+model = YOLO(MODEL_PATH)
 TRACKER_CFG = os.path.join(BASE_DIR, "bytetrack_fixed.yaml")
 
 # =================== 3. SUMBER VIDEO (RTSP / FILE) ===================
@@ -103,6 +114,34 @@ if len(sys.argv) <= 1 and not rtsp_url:
 source   = sys.argv[1] if len(sys.argv) > 1 else rtsp_url
 is_live  = source.lower().startswith(("rtsp://", "rtsps://", "http://", "https://"))
 
+RTSP_OPEN_TIMEOUT_MS = 10000  # batas waktu membuka stream
+RTSP_READ_TIMEOUT_MS = 5000   # grab() menyerah setelah 5 s tanpa data → reconnect (default FFmpeg ~30 s)
+
+if is_live:
+    # TCP: lewat Wi-Fi, RTSP UDP sering kehilangan paket → gambar pecah/abu-abu. rtsps (TLS) memang wajib TCP.
+    os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = "rtsp_transport;tcp"
+
+
+def bersihkan_url(url):
+    """Buang parameter ?enableSrtp (link UniFi Protect). FFmpeg tidak mendukung SRTP;
+    stream tetap terenkripsi lewat TLS (rtsps) tanpa parameter ini."""
+    p = urlsplit(url)
+    query = [(k, v) for k, v in parse_qsl(p.query, keep_blank_values=True) if k.lower() != "enablesrtp"]
+    return urlunsplit(p._replace(query=urlencode(query)))
+
+
+def samarkan_url(url):
+    """URL tanpa username/password/path stream, agar kredensial kamera tidak tercetak di terminal."""
+    p = urlsplit(url)
+    return f"{p.scheme}://{p.netloc.rsplit('@', 1)[-1]}/***"
+
+
+def buka_video(src, live):
+    if not live:
+        return cv2.VideoCapture(src)
+    return cv2.VideoCapture(src, cv2.CAP_FFMPEG, [cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, RTSP_OPEN_TIMEOUT_MS,
+                                                  cv2.CAP_PROP_READ_TIMEOUT_MSEC, RTSP_READ_TIMEOUT_MS])
+
 
 class FrameReader:
     """Thread khusus pembaca video.
@@ -116,7 +155,7 @@ class FrameReader:
 
     def __init__(self, src, live):
         self.src, self.live = src, live
-        self.cap = cv2.VideoCapture(src)
+        self.cap = buka_video(src, live)
         self.fps = self.cap.get(cv2.CAP_PROP_FPS)
         self.q = queue.Queue(maxsize=1)
         self.epoch    = 0     # naik setiap timeline waktu putus (reconnect / PTS melompat)
@@ -138,7 +177,7 @@ class FrameReader:
                 print("[WARNING] Sinyal RTSP terputus! Menyambung ulang...")
                 self.cap.release()
                 time.sleep(1)
-                self.cap = cv2.VideoCapture(self.src)
+                self.cap = buka_video(self.src, self.live)
                 self.epoch += 1
                 self.last_pts = None
                 continue
@@ -185,11 +224,14 @@ class FrameReader:
             self.cap.release()
 
 
-print(f"[CV] Mencoba terhubung ke {source}...")
-reader = FrameReader(source, is_live)
+print(f"[CV] Mencoba terhubung ke {samarkan_url(source) if is_live else source}...")
+reader = FrameReader(bersihkan_url(source) if is_live else source, is_live)
 
 if not reader.cap.isOpened():
-    print("[ERROR] Gagal membuka RTSP. Pastikan terkoneksi Wi-Fi Teknik!")
+    if is_live:
+        print("[ERROR] Gagal membuka RTSP. Pastikan terkoneksi Wi-Fi Teknik & URL di rtsp_url.txt benar!")
+    else:
+        print(f"[ERROR] Gagal membuka video {source}")
     exit()
 
 video_fps = reader.fps if 0 < reader.fps < 240 else 30.0
@@ -310,6 +352,8 @@ while True:
         item = reader.q.get(timeout=5)
     except queue.Empty:
         print("[WARNING] Belum ada frame baru dari kamera...")
+        if cv2.waitKey(1) & 0xFF == ord('q'):  # jendela tetap responsif & bisa ditutup saat RTSP putus
+            break
         continue
     if item is None:
         break  # file video habis

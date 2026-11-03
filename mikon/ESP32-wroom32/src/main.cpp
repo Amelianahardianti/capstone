@@ -14,11 +14,12 @@
 //   1. IDLE  : hanya Kuning kedip. Merah & Hijau mati, PJU mati, layar mati.
 //              Menunggu push button / sensor pejalan kaki (piezo + ultrasonik)
 //              ATAU pesan START dari node lain.
-//   2. PREPARING : 3 detik setelah trigger. Kuning TETAP kedip, buzzer bunyi
-//              panjang (tanda trigger diterima), countdown belum jalan.
-//   3. TIMER : Merah nyala, PILOT nyala, PJU sesuai LDR, 7-segment 15 -> 0,
-//              buzzer bunyi. LDR dibaca oleh node yang tombolnya ditekan,
-//              hasilnya (PJU on/off) dibagikan ke node lain.
+//   2. PREPARING : 6 detik setelah trigger. Kuning TETAP kedip, buzzer bunyi
+//              panjang 5 detik (tanda trigger diterima) lalu diam 1 detik,
+//              countdown belum jalan. Ditahan selama CV melaporkan NGEBUT (maks 15 s).
+//   3. TIMER : Merah nyala, PILOT nyala, PJU sesuai LDR, 7-segment N -> 0
+//              (N dari CV, default 15), buzzer bunyi. LDR dibaca oleh node yang
+//              tombolnya ditekan, hasilnya (PJU on/off) dibagikan ke node lain.
 //   4. HIJAU : (setelah countdown habis) Hijau nyala 7 detik, Kuning mati.
 //   -> kembali ke IDLE (PJU dimatikan, kuning kedip lagi).
 //
@@ -27,13 +28,13 @@
 //     dari "posisi" = millis() - waktuMulaiSiklus, jadi untuk menyamakan dua
 //     node cukup menyamakan posisi siklusnya.
 //   - Node yang tombolnya ditekan = pemilik siklus. Ia mengirim START lalu
-//     heartbeat STATE tiap 1 detik. Node lain ikut / mengoreksi drift.
+//     heartbeat STATE tiap 0,5 detik. Node lain ikut / mengoreksi drift.
 //   - Tombol ditekan hampir bersamaan di kedua sisi -> idSiklus terkecil menang.
 //   - Pesan dikirim lewat DUA jalur sekaligus: MQTT (WiFi + broker laptop)
 //     dan ESP-NOW (langsung ESP ke ESP). WiFi/broker mati -> ESP-NOW tetap
 //     menyinkronkan. Dua-duanya mati -> tiap node tetap jalan sendiri.
 //
-// Kedua ESP memakai kode yang SAMA. Bedanya hanya NODE_ID (lihat platformio.ini).
+// Kedua ESP memakai kode yang SAMA. Bedanya hanya NODE_ID & ADA_BUZZER (lihat platformio.ini).
 // Semua proses lampu berbasis millis() (tanpa delay), jaringan di task core 0.
 // ===============================================================
 
@@ -42,6 +43,11 @@
 // Jika kosong, ID diambil otomatis dari MAC address.
 #ifndef NODE_ID
 #define NODE_ID ""
+#endif
+
+// 1 = ada buzzer di PIN_BUZZER (node_a), 0 = tanpa buzzer (node_b): pin dibiarkan INPUT.
+#ifndef ADA_BUZZER
+#define ADA_BUZZER 1
 #endif
 
 // ================= KONFIGURASI WIFI & MQTT ================= //
@@ -389,6 +395,7 @@ void setup() {
 
   Serial.println();
   catat("BOOT", "================ ESP32 START - NODE %s ================", idNode);
+  if (!ADA_BUZZER) catat("BOOT", "Node tanpa buzzer (ADA_BUZZER=0), GPIO%d tidak dipakai", PIN_BUZZER);
 
   // Jaringan di core 0, logika lampu tetap di loop() (core 1)
   xTaskCreatePinnedToCore(taskJaringan, "Task_Jaringan", 6144, NULL, 1, NULL, 0);
@@ -518,10 +525,16 @@ void terapkanPJU() {
   digitalWrite(PIN_PJU, nyala ? RELAY_ON : RELAY_OFF);
 }
 
+// Tiap fase mengatur SEMUA output-nya sendiri (PILOT, PJU, 7-segment), jadi tetap benar
+// walau fase melompat mundur, mis. MERAH -> PREPARING saat konflik siklus / koreksi drift.
 void gantiFase(FaseSistem baru, unsigned long sekarang) {
   fase = baru;
   switch (baru) {
     case FASE_PREP:
+      digitalWrite(PIN_PILOT, LOW);
+      terapkanPJU(); // PJU baru nyala di MERAH
+      resetSevenSegment();
+      angkaTampil = -1;
       catat("FASE", "PREPARING : buzzer panjang %lu s + diam %lu s, countdown dalam %lu ms",
            (MS_PREP - BUZZER_JEDA_PREP_MS) / 1000, BUZZER_JEDA_PREP_MS / 1000,
            MS_PREP - min(MS_PREP, sekarang - waktuMulaiSiklus));
@@ -537,6 +550,7 @@ void gantiFase(FaseSistem baru, unsigned long sekarang) {
 
     case FASE_HIJAU:
       digitalWrite(PIN_PILOT, LOW);
+      terapkanPJU();
       resetSevenSegment();
       angkaTampil = -1;
       catat("FASE", "HIJAU     : %lu s", DURASI_HIJAU_MS / 1000);
@@ -943,10 +957,10 @@ void updateBuzzer(unsigned long sekarang) {
   setBuzzer(bunyi);
 }
 
-// Pinmode hanya diubah saat status berubah
+// Pinmode hanya diubah saat status berubah. Node tanpa buzzer (ADA_BUZZER=0) tidak menyentuh pin.
 void setBuzzer(bool bunyi) {
   static bool statusTerakhir = false;
-  if (bunyi == statusTerakhir) return;
+  if (!ADA_BUZZER || bunyi == statusTerakhir) return;
   statusTerakhir = bunyi;
 
   if (bunyi) {
