@@ -52,8 +52,8 @@
 
 // ================= KONFIGURASI WIFI & MQTT ================= //
 // Hotspot laptop (Windows Mobile hotspot, 2.4 GHz). IP laptop di hotspot selalu 192.168.137.1.
-const char* WIFI_SSID = "cameliaa";
-const char* WIFI_PASS = "cameliaa";
+const char* WIFI_SSID = "LAPTOP-7644N0C9 8053";
+const char* WIFI_PASS = "72r4(4H5";
 const char* MQTT_HOST = "192.168.137.1";    // IP laptop (Mosquitto)
 const uint16_t MQTT_PORT = 1883;
 
@@ -149,7 +149,11 @@ const unsigned long KALIBRASI_MS = 3000;
 // Piezo: dianggap "ada injakan" jika puncak sinyal melebihi baseline (nilai diam)
 // sebanyak ambang. Ambang = nilai terbesar dari 3 hal di bawah, jadi otomatis
 // ikut naik kalau noise-nya besar. Makin besar angkanya = makin TIDAK sensitif.
-const int   PIEZO_DELTA_MIN    = 400;   // ambang minimum di atas baseline (ADC 0-4095)
+// Piezo diam terbaca hampir 0, jadi ambang di log ≈ PIEZO_DELTA_MIN (kecuali noise/kalibrasi lebih
+// besar). Dulu 400: kira-kira 0,45 V di pin ≈ 5 V di piezo (pembagi 100k/10k), injakan biasa tidak
+// pernah sampai. Cara menyetel: lihat kolom "Piezo" di log SENSOR saat diinjak, pasang ambang di
+// bawah nilai itu. Kalau tanpa injakan sudah [AKTIF] (ada gangguan di jalur piezo), naikkan lagi.
+const int   PIEZO_DELTA_MIN    = 100;   // ambang minimum di atas baseline (ADC 0-4095)
 const float PIEZO_FAKTOR_NOISE = 5.0;   // ambang >= faktor x rata-rata noise
 const float PIEZO_FAKTOR_KALIB = 1.5;   // ambang >= 1,5 x lonjakan terbesar saat kalibrasi
 const float PIEZO_ALPHA        = 0.01;  // kecepatan baseline/noise menyesuaikan (per 10 ms)
