@@ -13,6 +13,8 @@ import torch
 import paho.mqtt.client as mqtt
 from ultralytics import YOLO
 
+from layar_besar import LayarBesar
+
 # ===============================================================
 # SMART SAFE WALKING PATH — Final Edge CV Module v8 (perbaikan dari v7)
 # Metode kecepatan : Homografi (piksel → meter di permukaan jalan) + regresi posisi-waktu
@@ -38,6 +40,9 @@ from ultralytics import YOLO
 #
 # RTSP: URL di rtsp_url.txt (lihat rtsp_url.example.txt). Dibuka lewat FFmpeg dengan transport TCP,
 # timeout buka/baca, ?enableSrtp dibuang, dan sambung ulang otomatis kalau stream putus.
+#
+# Tampilan: layar_besar.py (untuk layar besar lewat HDMI) — video + hasil CV, dan lampu sensor
+# node A & B dari MQTT. F = layar penuh, Q = keluar, SPASI = simulasi countdown lokal.
 #
 # Pemakaian: python testvid_fixed.py            → RTSP kamera
 #            python testvid_fixed.py video.mp4  → file video (untuk uji ulang)
@@ -346,17 +351,26 @@ def kecepatan_regresi(riwayat):
     return abs(float((t * (y - y.mean())).sum() / (t * t).sum())) * 3.6
 
 
+# Jendela tampilan (layar besar): video + hasil CV + lampu sensor node A & B dari MQTT
+layar = LayarBesar()
+
 # =================== 7. LOOP UTAMA ===================
+terakhir_frame = time.time()
 while True:
     try:
-        item = reader.q.get(timeout=5)
+        item = reader.q.get(timeout=0.2)
     except queue.Empty:
-        print("[WARNING] Belum ada frame baru dari kamera...")
-        if cv2.waitKey(1) & 0xFF == ord('q'):  # jendela tetap responsif & bisa ditutup saat RTSP putus
+        # Kamera belum mengirim frame (RTSP putus/menyambung ulang): layar tetap diperbarui
+        # (jam & lampu sensor tetap hidup), jendela tetap bisa ditutup, peringatan tiap 5 s
+        if time.time() - terakhir_frame > 5:
+            print("[WARNING] Belum ada frame baru dari kamera...")
+            terakhir_frame = time.time()
+        if layar.tampilkan() == ord('q'):
             break
         continue
     if item is None:
         break  # file video habis
+    terakhir_frame = time.time()
 
     # frame_ts: waktu kamera (untuk kecepatan). now: jam dinding (untuk countdown & FPS UI).
     original_frame, frame_ts, epoch = item
@@ -396,6 +410,7 @@ while True:
 
     kepadatan  = 0
     ada_ngebut = False
+    kecepatan_tertinggi = None  # km/h tertinggi di frame ini (untuk tampilan)
 
     if results[0].boxes.id is not None:
         boxes     = results[0].boxes.xywh.cpu().numpy()
@@ -443,6 +458,8 @@ while True:
             is_ngebut     = kecepatan_kmh is not None and kecepatan_kmh > SPEED_THRESHOLD_KMH
             if is_ngebut:
                 ada_ngebut = True
+            if kecepatan_kmh is not None:
+                kecepatan_tertinggi = max(kecepatan_tertinggi or 0, kecepatan_kmh)
 
             if kecepatan_kmh is None:
                 color, spd_label = (150, 150, 150), "mengukur..."
@@ -544,35 +561,26 @@ while True:
         cv2.putText(frame, nama, (q[0] - roi_left + 5, q[1] - roi_top + 4),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.45, warna, 1)
 
-    # UI Kendaraan & Status
-    cv2.putText(frame, f"Kendaraan: {kepadatan}", (20, 30),
-                cv2.FONT_HERSHEY_SIMPLEX, 1, (255, 255, 255), 2)
-
-    status_color = (0, 0, 255) if status_jalan == "NGEBUT" else (0, 255, 0)
-    cv2.putText(frame, f"Status: {status_jalan}", (20, 70),
-                cv2.FONT_HERSHEY_SIMPLEX, 1, status_color, 3)
-
+    # Kendaraan, status, countdown & MQTT tampil di panel layar_besar (tidak ditulis di atas video)
     # UI Simulasi Timer
     if is_crossing:
         # Layar saat sedang nyeberang (Countdown Jalan)
         cv2.putText(frame, f"NYEBERANG: {countdown_val}s", (int(w_roi/2) - 150, 100),
                     cv2.FONT_HERSHEY_SIMPLEX, 1.5, (0, 255, 255), 4)
-    else:
-        # Layar Standby
-        timer_color = (0, 165, 255) # Orange
-        cv2.putText(frame, f"Countdown: {target_timer}s ({kategori})", (20, 110),
-                    cv2.FONT_HERSHEY_SIMPLEX, 1, timer_color, 3)
-        cv2.putText(frame, f"MQTT: {'OK' if client.is_connected() else 'belum tersambung'} | [SPASI] simulasi",
-                    (20, 140), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (200, 200, 200), 2)
 
     cv2.putText(frame,
                 f"Kalibrasi A-B: {JARAK_KALIBRASI_METER}m | Garis abu: tiap 5m | Threshold: {SPEED_THRESHOLD_KMH}km/h",
                 (10, h_roi - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.35, (180, 180, 180), 1)
 
-    cv2.imshow("Smart Safe Walking Path - Edge Analytics", frame)
-
-    # Deteksi Keyboard
-    key = cv2.waitKey(1) & 0xFF
+    # frame = potongan (view) dari original_frame, jadi semua anotasi di atas ikut ada di original_frame
+    key = layar.tampilkan(original_frame, {
+        "kategori"       : kategori,
+        "status"         : status_jalan,
+        "timer"          : target_timer,
+        "kecepatan_maks" : kecepatan_tertinggi,
+        "batas_kecepatan": SPEED_THRESHOLD_KMH,
+        "mqtt_cv"        : client.is_connected(),
+    })
     if key == ord('q'):
         break
     elif key == ord(' '):  # Tombol SPASI ditekan (simulasi lokal)
@@ -587,7 +595,7 @@ for tid, td in track_data.items():
     if td["maks"] is not None:
         print(f"[SPEED] ID {tid} ({td['kelas']}): maks {td['maks']} km/h")
 reader.stop()
-cv2.destroyAllWindows()
+layar.tutup()
 client.loop_stop()
 client.disconnect()
 print("[MQTT] Koneksi ditutup.")
