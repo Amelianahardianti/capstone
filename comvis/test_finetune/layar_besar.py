@@ -329,7 +329,7 @@ class LayarBesar:
             sensor[1] = ("ULTRASONIK", jarak, ultra)
             if ada_ldr and "ldr_gelap" in d:
                 gelap = d["ldr_gelap"] == 1  # terdeteksi = gelap → PJU menyala saat menyeberang
-                sensor[3] = ("LDR", "terdeteksi" if gelap else "tidak", gelap)
+                sensor[3] = ("LDR", "terdeteksi" if gelap else "-", gelap)
         if n["online"] != "offline":
             tombol = now - n["t_deteksi"]["tombol"] <= TOMBOL_TAHAN_S
             sensor[2] = ("TOMBOL", "ditekan" if tombol else "-", tombol)
