@@ -42,7 +42,8 @@ from layar_besar import LayarBesar
 # timeout buka/baca, ?enableSrtp dibuang, dan sambung ulang otomatis kalau stream putus.
 #
 # Tampilan: layar_besar.py (untuk layar besar lewat HDMI) — video + hasil CV, dan lampu sensor
-# node A & B dari MQTT. F = layar penuh, Q = keluar, SPASI = simulasi countdown lokal.
+# node A & B dari MQTT. F = layar penuh, Q = keluar, SPASI = simulasi countdown lokal,
+# A = halaman ADMIN (ubah batas kecepatan & ambang kepadatan saat program jalan).
 #
 # Pemakaian: python testvid_fixed.py            → RTSP kamera
 #            python testvid_fixed.py video.mp4  → file video (untuk uji ulang)
@@ -351,8 +352,13 @@ def kecepatan_regresi(riwayat):
     return abs(float((t * (y - y.mean())).sum() / (t * t).sum())) * 3.6
 
 
-# Jendela tampilan (layar besar): video + hasil CV + lampu sensor node A & B dari MQTT
-layar = LayarBesar()
+# Jendela tampilan (layar besar): video + hasil CV + lampu sensor node A & B dari MQTT.
+# Nilai di bawah bisa diubah di halaman ADMIN (tombol A) dan dibaca ulang tiap frame.
+layar = LayarBesar(pengaturan={
+    "batas_kecepatan": SPEED_THRESHOLD_KMH,
+    "padat_sedang"   : PADAT_SEDANG_MIN,
+    "padat_padat"    : PADAT_PADAT_MIN,
+})
 
 # =================== 7. LOOP UTAMA ===================
 terakhir_frame = time.time()
@@ -375,6 +381,11 @@ while True:
     # frame_ts: waktu kamera (untuk kecepatan). now: jam dinding (untuk countdown & FPS UI).
     original_frame, frame_ts, epoch = item
     now = time.time()
+
+    # Ambang dari halaman ADMIN: perubahan langsung berlaku di frame ini, model tetap berjalan
+    SPEED_THRESHOLD_KMH = layar.pengaturan["batas_kecepatan"]
+    PADAT_SEDANG_MIN    = layar.pengaturan["padat_sedang"]
+    PADAT_PADAT_MIN     = layar.pengaturan["padat_padat"]
 
     # ---- ROI (Region of Interest) ----
     h_orig, w_orig = original_frame.shape[:2]
@@ -574,6 +585,7 @@ while True:
 
     # frame = potongan (view) dari original_frame, jadi semua anotasi di atas ikut ada di original_frame
     key = layar.tampilkan(original_frame, {
+        "kendaraan"      : kepadatan_halus,  # hanya ditampilkan di halaman ADMIN
         "kategori"       : kategori,
         "status"         : status_jalan,
         "timer"          : target_timer,

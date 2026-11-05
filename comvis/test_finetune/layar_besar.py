@@ -25,6 +25,10 @@ from PIL import Image, ImageDraw, ImageFont
 #
 # Ke layar besar: geser jendela ke layar HDMI lalu tekan F (layar penuh, F lagi untuk keluar),
 # atau pilih "Duplicate" / "Second screen only" di Windows (Win+P). Q atau tombol X = keluar.
+#
+# Halaman ADMIN (tombol A, klik mouse): ubah batas kecepatan NGEBUT & ambang kepadatan CV saat
+# program jalan, model tidak berhenti. Untuk demo ke pengunjung (mis. batas diturunkan agar kendaraan
+# CCTV Teknik yang pelan tetap terhitung NGEBUT). Nilai kembali ke awal saat program dijalankan ulang.
 # ===============================================================
 
 NAMA_JENDELA = "Smart Safe Walking Path"
@@ -47,6 +51,21 @@ M = 24
 KOTAK_VIDEO = (M, 148, 1280, 720)        # x, y, lebar, tinggi area video
 X_KANAN     = M + 1280 + M               # kolom kartu node
 LEBAR_KANAN = LEBAR - X_KANAN - M
+
+# Halaman ADMIN: (kunci, judul, keterangan, satuan, langkah, minimum, maksimum)
+PENGATURAN_ADMIN = [
+    ("batas_kecepatan", "Batas kecepatan", "kendaraan di atas batas ini dianggap NGEBUT", "km/h", 5, 5, 120),
+    ("padat_sedang", "Kepadatan SEDANG", "mulai dari jumlah kendaraan ini", "kendaraan", 1, 1, 29),
+    ("padat_padat", "Kepadatan PADAT", "mulai dari jumlah kendaraan ini", "kendaraan", 1, 2, 30),
+]
+ADMIN_KIRI  = (M, 104, 920, TINGGI - 104 - M)                       # kartu pengaturan: x, y, lebar, tinggi
+ADMIN_KANAN = (2 * M + 920, 104, LEBAR - 3 * M - 920, TINGGI - 104 - M)  # kartu pratinjau
+KOTAK_VIDEO_ADMIN = (ADMIN_KANAN[0] + 16, 168, ADMIN_KANAN[2] - 32, (ADMIN_KANAN[2] - 32) * 9 // 16)
+ADMIN_Y_BARIS, ADMIN_TINGGI_BARIS = 214, 200
+ADMIN_X_KURANG = ADMIN_KIRI[0] + ADMIN_KIRI[2] - 32 - 84 - 160 - 84  # tombol −, kotak nilai 160, tombol +
+ADMIN_X_TAMBAH = ADMIN_X_KURANG + 84 + 160
+TOMBOL_RESET   = (M + 32, 952, M + 332, 1024)
+TOMBOL_KEMBALI = (M + 356, 952, M + 920 - 32, 1024)
 
 # Warna RGB (PIL). Untuk OpenCV dibalik ke BGR. Tema terang: latar putih kebiruan, kartu putih.
 LATAR  = (236, 241, 247)
@@ -97,8 +116,13 @@ def _node_baru():
 
 
 class LayarBesar:
-    def __init__(self, pakai_kamera=True, broker=MQTT_BROKER, port=MQTT_PORT):
+    def __init__(self, pakai_kamera=True, pengaturan=None, broker=MQTT_BROKER, port=MQTT_PORT):
+        """pengaturan: nilai awal halaman ADMIN {"batas_kecepatan", "padat_sedang", "padat_padat"}.
+        testvid_fixed.py membaca layar.pengaturan tiap frame. None = halaman ADMIN tidak tersedia."""
         self.pakai_kamera = pakai_kamera
+        self.pengaturan      = dict(pengaturan) if pengaturan else None
+        self.pengaturan_awal = dict(pengaturan) if pengaturan else None
+        self.halaman = "utama"  # "utama" / "admin", diganti dengan tombol A
         self.lock    = threading.Lock()
         self.node    = {nid: _node_baru() for nid in NODE_TAMPIL}
         self.info    = None    # ringkasan CV terbaru dari testvid_fixed.py
@@ -185,17 +209,23 @@ class LayarBesar:
                     for nid, n in self.node.items() if nid in NODE_TAMPIL}
 
     def _gambar_panel(self, now):
+        """(halaman, kanvas BGR) — halaman ikut disimpan agar video ditempel di kotak yang sesuai."""
+        halaman = self.halaman
         img = Image.new("RGB", (LEBAR, TINGGI), LATAR)
         g = ImageDraw.Draw(img)
-        self._gambar_kepala(g, now)
-        self._gambar_kartu_video(g, now)
-        self._gambar_ringkasan_cv(g, self.info)
-        nodes = self._salin_node()
-        tinggi_kartu = (TINGGI - 104 - M - M) // 2
-        for i, nid in enumerate(NODE_TAMPIL):
-            self._gambar_node(g, X_KANAN, 104 + i * (tinggi_kartu + M), LEBAR_KANAN, tinggi_kartu,
-                              nid, nodes[nid], now)
-        return np.ascontiguousarray(np.asarray(img)[:, :, ::-1])  # RGB → BGR untuk OpenCV
+        if halaman == "admin":
+            self._gambar_kepala(g, now, "ADMIN")
+            self._gambar_admin(g, self.info)
+        else:
+            self._gambar_kepala(g, now, "SMART SAFE WALKING PATH")
+            self._gambar_kartu_video(g)
+            self._gambar_ringkasan_cv(g, self.info)
+            nodes = self._salin_node()
+            tinggi_kartu = (TINGGI - 104 - M - M) // 2
+            for i, nid in enumerate(NODE_TAMPIL):
+                self._gambar_node(g, X_KANAN, 104 + i * (tinggi_kartu + M), LEBAR_KANAN, tinggi_kartu,
+                                  nid, nodes[nid], now)
+        return halaman, np.ascontiguousarray(np.asarray(img)[:, :, ::-1])  # RGB → BGR untuk OpenCV
 
     def _chip(self, g, x_kanan, y, teks, warna):
         """Label kecil berbulatan dengan titik warna, rata kanan di x_kanan. Mengembalikan x kirinya."""
@@ -207,8 +237,8 @@ class LayarBesar:
         g.text((x + 40, y + 20), teks, font=f, fill=TEKS, anchor="lm")
         return x
 
-    def _gambar_kepala(self, g, now):
-        g.text((M, 54), "SMART SAFE WALKING PATH", font=font(44, True), fill=TEKS, anchor="lm")
+    def _gambar_kepala(self, g, now, judul):
+        g.text((M, 54), judul, font=font(44, True), fill=TEKS, anchor="lm")
 
         x = LEBAR - M
         g.text((x, 30), time.strftime("%H:%M:%S", time.localtime(now)), font=font(44, True),
@@ -222,11 +252,17 @@ class LayarBesar:
             else:
                 self._chip(g, x, 34, "MENUNGGU KAMERA" if self.t_frame == 0 else "KAMERA TERPUTUS", MERAH)
 
-    def _gambar_kartu_video(self, g, now):
+    def _gambar_kartu_video(self, g):
         x, y, w, h = KOTAK_VIDEO
         g.rounded_rectangle((x - 2, y - 44, x + w + 2, y + h + 2), radius=14, fill=KARTU, outline=GARIS, width=2)
         g.text((x + 14, y - 22), "Live Kamera", font=font(22, True), fill=TEKS, anchor="lm")
+        self._gambar_kosong_video(g, KOTAK_VIDEO)
+
+    def _gambar_kosong_video(self, g, kotak):
+        x, y, w, h = kotak
         g.rectangle((x, y, x + w - 1, y + h - 1), fill=LATAR_VIDEO)
+        if self.pakai_kamera and time.time() - self.t_frame <= KAMERA_BASI_S:
+            return  # video sedang tampil: tanpa tulisan (tidak mengintip di sisi video yang lebih sempit)
         # Tertutup video kalau frame ada; terlihat saat kamera belum/tidak tersambung
         if not self.pakai_kamera:
             pesan, sub = "Mode sensor saja", "jalankan testvid_fixed.py untuk menampilkan kamera"
@@ -317,19 +353,115 @@ class LayarBesar:
         for i, teks in enumerate(kejadian[:2]):
             g.text((x0 + 24, y0 + h - 78 + i * 34), teks, font=font(20), fill=REDUP if i else TEKS, anchor="lt")
 
+    # ---------------- Halaman ADMIN ----------------
+    def _tombol_admin(self):
+        """Daftar ((x1, y1, x2, y2), aksi) tombol halaman ADMIN, dipakai untuk menggambar & klik mouse."""
+        daftar = []
+        for i, spes in enumerate(PENGATURAN_ADMIN):
+            ry = ADMIN_Y_BARIS + i * ADMIN_TINGGI_BARIS
+            daftar.append(((ADMIN_X_KURANG, ry + 20, ADMIN_X_KURANG + 84, ry + 104), ("ubah", spes, -1)))
+            daftar.append(((ADMIN_X_TAMBAH, ry + 20, ADMIN_X_TAMBAH + 84, ry + 104), ("ubah", spes, +1)))
+        daftar.append((TOMBOL_RESET, ("reset",)))
+        daftar.append((TOMBOL_KEMBALI, ("kembali",)))
+        return daftar
+
+    def _klik(self, event, x, y, flags, param):
+        """Mouse di jendela (koordinat sudah dalam piksel kanvas 1920x1080)."""
+        if event != cv2.EVENT_LBUTTONDOWN or self.halaman != "admin":
+            return
+        for (x1, y1, x2, y2), aksi in self._tombol_admin():
+            if x1 <= x <= x2 and y1 <= y <= y2:
+                self._jalankan(aksi)
+                break
+
+    def _jalankan(self, aksi):
+        if aksi[0] == "ubah":
+            (kunci, judul, _, satuan, langkah, minimum, maksimum), arah = aksi[1], aksi[2]
+            nilai = min(maksimum, max(minimum, self.pengaturan[kunci] + arah * langkah))
+            # Ambang PADAT harus selalu di atas ambang SEDANG
+            if kunci == "padat_sedang":
+                nilai = min(nilai, self.pengaturan["padat_padat"] - 1)
+            elif kunci == "padat_padat":
+                nilai = max(nilai, self.pengaturan["padat_sedang"] + 1)
+            if nilai != self.pengaturan[kunci]:
+                self.pengaturan[kunci] = nilai
+                print(f"[ADMIN] {judul} = {nilai} {satuan}")
+        elif aksi[0] == "reset":
+            self.pengaturan.update(self.pengaturan_awal)
+            print("[ADMIN] Pengaturan dikembalikan ke nilai awal")
+        elif aksi[0] == "kembali":
+            self.halaman = "utama"
+
+    def _gambar_tombol(self, g, kotak, teks, utama, ukuran=26):
+        """Tombol utama = biru berteks putih, selain itu putih bergaris."""
+        g.rounded_rectangle(kotak, radius=16, fill=BIRU if utama else KARTU,
+                            outline=BIRU if utama else MATI, width=2)
+        g.text(((kotak[0] + kotak[2]) // 2, (kotak[1] + kotak[3]) // 2), teks, font=font(ukuran, True),
+               fill=KARTU if utama else TEKS, anchor="mm")
+
+    def _gambar_admin(self, g, info):
+        # ---- Kiri: pengaturan ----
+        x, y, w, h = ADMIN_KIRI
+        g.rounded_rectangle((x, y, x + w, y + h), radius=14, fill=KARTU, outline=GARIS, width=2)
+        g.text((x + 32, y + 30), "Pengaturan Computer Vision", font=font(30, True), fill=TEKS, anchor="lt")
+        g.text((x + 32, y + 72), "Berlaku langsung, model tetap berjalan (tidak perlu restart).",
+               font=font(22), fill=REDUP, anchor="lt")
+        for i, (kunci, judul, ket, satuan, *_) in enumerate(PENGATURAN_ADMIN):
+            ry = ADMIN_Y_BARIS + i * ADMIN_TINGGI_BARIS
+            g.line((x + 32, ry, x + w - 32, ry), fill=GARIS, width=2)
+            nilai, awal = self.pengaturan[kunci], self.pengaturan_awal[kunci]
+            g.text((x + 32, ry + 26), judul, font=font(30, True), fill=TEKS, anchor="lt")
+            g.text((x + 32, ry + 70), ket, font=font(22), fill=REDUP, anchor="lt")
+            g.text((x + 32, ry + 106), f"nilai awal {awal} {satuan}", font=font(20), fill=MATI, anchor="lt")
+            cx = ADMIN_X_KURANG + 84 + 80
+            g.text((cx, ry + 54), str(nilai), font=font(56, True),
+                   fill=gelapkan(BIRU) if nilai != awal else TEKS, anchor="mm")
+            g.text((cx, ry + 104), satuan, font=font(20), fill=REDUP, anchor="mm")
+        for kotak, aksi in self._tombol_admin():
+            if aksi[0] == "ubah":
+                self._gambar_tombol(g, kotak, "−" if aksi[2] < 0 else "+", True, 48)
+        self._gambar_tombol(g, TOMBOL_RESET, "Reset ke nilai awal", False)
+        self._gambar_tombol(g, TOMBOL_KEMBALI, "Kembali ke tampilan utama (A)", True)
+
+        # ---- Kanan: pratinjau video + hasil CV saat ini ----
+        x, y, w, h = ADMIN_KANAN
+        g.rounded_rectangle((x, y, x + w, y + h), radius=14, fill=KARTU, outline=GARIS, width=2)
+        g.text((x + 16, y + 32), "Pratinjau Live Kamera", font=font(26, True), fill=TEKS, anchor="lm")
+        self._gambar_kosong_video(g, KOTAK_VIDEO_ADMIN)
+        if info:
+            v = info.get("kecepatan_maks")
+            baris = [("Kendaraan di jalur (3 detik terakhir)", f"{info['kendaraan']}  →  {info['kategori']}"),
+                     ("Kecepatan tertinggi", f"{v if v is not None else '-'} km/h  →  {info['status']}"),
+                     ("Jatah menyeberang", f"{info['timer']} detik")]
+        else:
+            baris = [(judul, "-") for judul in
+                     ("Kendaraan di jalur (3 detik terakhir)", "Kecepatan tertinggi", "Jatah menyeberang")]
+        yb = KOTAK_VIDEO_ADMIN[1] + KOTAK_VIDEO_ADMIN[3] + 28
+        for i, (label, nilai) in enumerate(baris):
+            yy = yb + i * 62
+            g.text((x + 24, yy + 22), label, font=font(24), fill=REDUP, anchor="lm")
+            g.text((x + w - 24, yy + 22), nilai, font=font(30, True), fill=TEKS, anchor="rm")
+            g.line((x + 24, yy + 50, x + w - 24, yy + 50), fill=GARIS, width=1)
+        mqtt_cv = info and info["mqtt_cv"]
+        g.text((x + 24, y + h - 64), "Status NGEBUT dikirim ke ESP: saat ada penyeberang, fase BERSIAP ditahan "
+               "(maks 15 detik).", font=font(20), fill=REDUP, anchor="lm")
+        g.text((x + 24, y + h - 32), "MQTT CV → ESP: " + ("tersambung" if mqtt_cv else "belum tersambung"),
+               font=font(20, True), fill=HIJAU if mqtt_cv else MERAH, anchor="lm")
+
     # ---------------- Komposisi & jendela (thread utama) ----------------
     def susun(self, frame=None, info=None):
         """Kanvas BGR 1920x1080: panel terbaru + video. frame = frame kamera ASLI yang sudah dianotasi."""
         if info is not None:
             self.info = info
-        kanvas = self.panel.copy()
+        halaman, panel = self.panel
+        kanvas = panel.copy()
         if frame is not None:
             self.t_frame = time.time()
-            self._tempel_video(kanvas, frame)
+            self._tempel_video(kanvas, frame, KOTAK_VIDEO_ADMIN if halaman == "admin" else KOTAK_VIDEO)
         return kanvas
 
-    def _tempel_video(self, kanvas, frame):
-        x, y, w, h = KOTAK_VIDEO
+    def _tempel_video(self, kanvas, frame, kotak):
+        x, y, w, h = kotak
         fh, fw = frame.shape[:2]
         s = min(w / fw, h / fh)
         nw, nh = int(fw * s), int(fh * s)
@@ -338,20 +470,23 @@ class LayarBesar:
         kanvas[oy:oy + nh, ox:ox + nw] = kecil
 
     def tampilkan(self, frame=None, info=None):
-        """Gambar ke jendela dan kembalikan tombol keyboard (seperti cv2.waitKey). F = layar penuh.
-        Jendela ditutup dengan X → dikembalikan 'q'."""
+        """Gambar ke jendela dan kembalikan tombol keyboard (seperti cv2.waitKey). F = layar penuh,
+        A = halaman ADMIN / kembali. Jendela ditutup dengan X → dikembalikan 'q'."""
         kanvas = self.susun(frame, info)
         if not self.jendela_dibuat:
             cv2.namedWindow(NAMA_JENDELA, cv2.WINDOW_NORMAL | cv2.WINDOW_KEEPRATIO)
             # Ukuran awal kecil agar muat di layar laptop dengan skala Windows 125-150%
             cv2.resizeWindow(NAMA_JENDELA, 1152, 648)
             cv2.moveWindow(NAMA_JENDELA, 40, 40)
+            cv2.setMouseCallback(NAMA_JENDELA, self._klik)
             self.jendela_dibuat = True
             self.atur_layar_penuh(self.layar_penuh)
         cv2.imshow(NAMA_JENDELA, kanvas)
         key = cv2.waitKey(1) & 0xFF
         if key in (ord('f'), ord('F')):
             self.atur_layar_penuh(not self.layar_penuh)
+        elif key in (ord('a'), ord('A')) and self.pengaturan is not None:
+            self.halaman = "admin" if self.halaman == "utama" else "utama"
         if cv2.getWindowProperty(NAMA_JENDELA, cv2.WND_PROP_VISIBLE) < 1:
             return ord('q')
         return key
