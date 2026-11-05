@@ -11,7 +11,8 @@
 // + Sinkronisasi 2 node (dua sisi penyeberangan) lewat MQTT + ESP-NOW
 //
 // Siklus sistem:
-//   1. IDLE  : hanya Kuning kedip. Merah & Hijau mati, PJU mati, layar mati.
+//   1. IDLE  : hanya Kuning kedip. Merah & Hijau mati, PJU mati, layar "00" (standby,
+//              tidak di-BLANK agar IC 74LS47 tidak bocor, lihat LAYAR_BOLEH_BLANK).
 //              Menunggu push button / sensor pejalan kaki (piezo + ultrasonik)
 //              ATAU pesan START dari node lain.
 //   2. PREPARING : 6 detik setelah trigger. Kuning TETAP kedip, buzzer bunyi
@@ -20,6 +21,7 @@
 //   3. TIMER : Merah nyala, PILOT nyala, PJU sesuai LDR, 7-segment N -> 0
 //              (N dari CV, default 15), buzzer bunyi. LDR dibaca oleh node yang
 //              tombolnya ditekan, hasilnya (PJU on/off) dibagikan ke node lain.
+//              Node tanpa LDR (ADA_LDR=0) memakai kondisi LDR yang dikirim node lain.
 //   4. HIJAU : (setelah countdown habis) Hijau nyala 7 detik, Kuning mati.
 //   -> kembali ke IDLE (PJU dimatikan, kuning kedip lagi).
 //
@@ -34,7 +36,7 @@
 //     dan ESP-NOW (langsung ESP ke ESP). WiFi/broker mati -> ESP-NOW tetap
 //     menyinkronkan. Dua-duanya mati -> tiap node tetap jalan sendiri.
 //
-// Kedua ESP memakai kode yang SAMA. Bedanya hanya NODE_ID & ADA_BUZZER (lihat platformio.ini).
+// Kedua ESP memakai kode yang SAMA. Bedanya hanya NODE_ID, ADA_BUZZER & ADA_LDR (lihat platformio.ini).
 // Semua proses lampu berbasis millis() (tanpa delay), jaringan di task core 0.
 // ===============================================================
 
@@ -50,10 +52,16 @@
 #define ADA_BUZZER 1
 #endif
 
+// 1 = ada modul LDR di PIN_LDR (node_a), 0 = tanpa LDR (node_b): kondisi gelap/terang diambil
+// dari node lain lewat pesan sinkron (field ldr), pin LDR tidak dibaca.
+#ifndef ADA_LDR
+#define ADA_LDR 1
+#endif
+
 // ================= KONFIGURASI WIFI & MQTT ================= //
 // Hotspot laptop (Windows Mobile hotspot, 2.4 GHz). IP laptop di hotspot selalu 192.168.137.1.
-const char* WIFI_SSID = "LAPTOP-7644N0C9 8053";
-const char* WIFI_PASS = "72r4(4H5";
+const char* WIFI_SSID = "cameliaa";
+const char* WIFI_PASS = "cameliaa";
 const char* MQTT_HOST = "192.168.137.1";    // IP laptop (Mosquitto)
 const uint16_t MQTT_PORT = 1883;
 
@@ -75,6 +83,10 @@ bool pejalanKakiTerdeteksi(unsigned long sekarang);
 void IRAM_ATTR isrEcho();
 void terapkanPJU();
 void kalibrasiSensor();
+int bacaLdrAO();
+uint8_t ldrSendiri();
+uint8_t ldrDipakai();
+void tulisOutput(int pin, int level);
 void kirimTopik(const char* sub, bool retain, const char* format, ...);
 void catat(const char* tag, const char* format, ...);
 void catatSerial(const char* tag, const char* format, ...);
@@ -153,11 +165,16 @@ const unsigned long KALIBRASI_MS = 3000;
 // besar). Dulu 400: kira-kira 0,45 V di pin ≈ 5 V di piezo (pembagi 100k/10k), injakan biasa tidak
 // pernah sampai. Cara menyetel: lihat kolom "Piezo" di log SENSOR saat diinjak, pasang ambang di
 // bawah nilai itu. Kalau tanpa injakan sudah [AKTIF] (ada gangguan di jalur piezo), naikkan lagi.
-const int   PIEZO_DELTA_MIN    = 100;   // ambang minimum di atas baseline (ADC 0-4095)
+// 100 terlalu sensitif (sering [AKTIF] tanpa injakan), 250 masih kurang, jadi dinaikkan ke 400.
+const int   PIEZO_DELTA_MIN    = 400;   // ambang minimum di atas baseline (ADC 0-4095)
 const float PIEZO_FAKTOR_NOISE = 5.0;   // ambang >= faktor x rata-rata noise
 const float PIEZO_FAKTOR_KALIB = 1.5;   // ambang >= 1,5 x lonjakan terbesar saat kalibrasi
 const float PIEZO_ALPHA        = 0.01;  // kecepatan baseline/noise menyesuaikan (per 10 ms)
 const unsigned long PIEZO_HOLD_MS = 1000; // injakan "diingat" 1 s, menunggu ultrasonik
+// Relay (kuning kedip tiap 0,5 s) & buzzer yang berganti menimbulkan lonjakan di ADC piezo
+// (uji 3 jam: ribuan deteksi palsu, hanya di node yang tersambung relay). Piezo diabaikan
+// selama ini setelah tiap pergantian. Injakan jauh lebih lama dari ini, jadi tetap terbaca.
+const unsigned long PIEZO_ABAIKAN_RELAY_MS = 60;
 
 // Ultrasonik: jarak latar (lantai/dinding di depan sensor) diukur saat kalibrasi.
 // Ada orang jika jarak < min(BATAS_JARAK_CM, jarak latar - MARGIN_LATAR_CM)
@@ -224,6 +241,26 @@ const unsigned long LOG_LINK_MS     = 10000;    // ringkasan status link di Seri
 // Jika PJU malah nyala saat terang, ganti menjadi LOW.
 const int LDR_GELAP = HIGH;
 
+// Ambang gelap/terang LDR diatur POTENSIOMETER di modul (komparator LM393), bukan di kode,
+// jadi lewat DO hanya terbaca GELAP/TERANG. Agar nilai cahayanya terlihat (dan ambangnya bisa
+// diperkirakan di monitor_sensor.py), sambungkan pin AO modul ke GPIO36 (VP) lalu isi 36 di sini.
+// AO maks 3,3 V: modul LDR harus diberi daya 3,3 V (bukan 5 V). -1 = AO tidak dipakai.
+const int PIN_LDR_AO = -1;
+
+// 7-segment 24V lewat 74LS47 (output open-collector, maks 15 V). Saat BLANK semua segmen mati,
+// tidak ada arus di resistor common, jadi pin output IC menahan ~24 V (> 15 V) -> IC bocor dan
+// layar menyala "88". Karena itu di luar countdown layar menampilkan "00" (ada segmen menyala,
+// resistor common menurunkan tegangan di pin IC). Ubah ke true HANYA setelah hardware diperbaiki
+// (tegangan layar <= 12 V lewat buck converter, atau IC diganti 74LS46/7446A yang tahan 30 V).
+const bool LAYAR_BOLEH_BLANK = false;
+
+// Node tanpa LDR: kondisi LDR node lain dipakai jika pesannya diterima < LDR_PEER_SEGAR_MS lalu
+// (dikirim di tiap heartbeat, termasuk saat IDLE). Tidak ada data -> PJU memakai nilai default ini
+// (ON = lebih aman bagi penyeberang jika ternyata malam).
+const uint8_t LDR_TIDAK_ADA = 2;                // nilai field ldr dari node tanpa LDR
+const unsigned long LDR_PEER_SEGAR_MS = 10000;
+const bool PJU_JIKA_LDR_TIDAK_DIKETAHUI = true;
+
 // true = saat ESP32 menyala, tiap relay dinyalakan 1 detik bergantian
 // (MERAH -> KUNING -> HIJAU -> PJU) untuk mengecek wiring relay.
 const bool TES_RELAY_SAAT_BOOT = true;
@@ -240,12 +277,14 @@ struct PesanSync {
   uint8_t  fase;       // FaseSistem pengirim
   bool     pju;        // keputusan PJU dari pemilik siklus
   uint8_t  dur;        // durasi countdown siklus ini (detik), dari CV oleh pemilik siklus
+  uint8_t  ldr;        // LDR pengirim saat ini: 1 gelap, 0 terang, LDR_TIDAK_ADA = pengirim tanpa LDR
   uint32_t stempel;    // millis() lokal saat posisiMs dicatat (kompensasi antrian)
   uint8_t  jalur;      // JalurPesan: lewat mana pesan ini diterima
 };
 
 const uint8_t ALAMAT_BROADCAST[6] = { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
-const uint32_t MAGIC_PAKET = 0x50594232; // "PYB2", menyaring paket ESP-NOW lain (PYB1 = firmware lama tanpa dur)
+// "PYB3", menyaring paket ESP-NOW lain (PYB1 = firmware lama tanpa dur, PYB2 = tanpa ldr)
+const uint32_t MAGIC_PAKET = 0x50594233;
 
 // Format paket ESP-NOW (biner, ukuran tetap)
 struct __attribute__((packed)) PaketNow {
@@ -257,6 +296,7 @@ struct __attribute__((packed)) PaketNow {
   uint8_t  fase;
   uint8_t  pju;
   uint8_t  dur;
+  uint8_t  ldr;
 };
 
 QueueHandle_t qKirim  = NULL;  // loop() -> taskJaringan (khusus MQTT)
@@ -334,6 +374,11 @@ float batasJarak = BATAS_JARAK_CM;     // batas efektif setelah kalibrasi
 int ultraHitung = 0;                   // berapa bacaan berturut-turut di bawah batas
 bool ultraDeteksi = false;
 bool piezoAktif = false;
+unsigned long waktuRelayBerubah = 0;   // millis() terakhir relay/buzzer berganti (lihat tulisOutput)
+
+// LDR dari node lain (dipakai node tanpa LDR), diperbarui tiap pesan sinkron masuk
+uint8_t ldrPeer = LDR_TIDAK_ADA;
+unsigned long waktuLdrPeer = 0;
 
 // ================= SETUP ================= //
 void setup() {
@@ -350,6 +395,7 @@ void setup() {
   attachInterrupt(digitalPinToInterrupt(PIN_ECHO), isrEcho, CHANGE);
   analogReadResolution(12);                     // 0 - 4095
   analogSetPinAttenuation(PIN_PIEZO, ADC_11db); // rentang ~0 - 3,1 V
+  if (PIN_LDR_AO >= 0) analogSetPinAttenuation(PIN_LDR_AO, ADC_11db);
 
   pinMode(PIN_PJU, OUTPUT);
   pinMode(LAMPU_MERAH, OUTPUT);
@@ -372,11 +418,11 @@ void setup() {
   pinMode(DEC2_C, OUTPUT); pinMode(DEC2_D, OUTPUT);
 
   // Kondisi awal: semua relay OFF, pilot OFF, 7-segment di-reset
-  digitalWrite(PIN_PJU, RELAY_OFF);
-  digitalWrite(LAMPU_MERAH, RELAY_OFF);
-  digitalWrite(LAMPU_KUNING, RELAY_OFF);
-  digitalWrite(LAMPU_HIJAU, RELAY_OFF);
-  digitalWrite(PIN_PILOT, LOW);
+  tulisOutput(PIN_PJU, RELAY_OFF);
+  tulisOutput(LAMPU_MERAH, RELAY_OFF);
+  tulisOutput(LAMPU_KUNING, RELAY_OFF);
+  tulisOutput(LAMPU_HIJAU, RELAY_OFF);
+  tulisOutput(PIN_PILOT, LOW);
   resetSevenSegment();
 
   // Identitas node: dari build flag, atau 6 digit terakhir MAC
@@ -400,6 +446,7 @@ void setup() {
   Serial.println();
   catat("BOOT", "================ ESP32 START - NODE %s ================", idNode);
   if (!ADA_BUZZER) catat("BOOT", "Node tanpa buzzer (ADA_BUZZER=0), GPIO%d tidak dipakai", PIN_BUZZER);
+  if (!ADA_LDR) catat("BOOT", "Node tanpa LDR (ADA_LDR=0), PJU ikut LDR node lain");
 
   // Jaringan di core 0, logika lampu tetap di loop() (core 1)
   xTaskCreatePinnedToCore(taskJaringan, "Task_Jaringan", 6144, NULL, 1, NULL, 0);
@@ -447,14 +494,17 @@ void mulaiSiklusLokal(unsigned long sekarang, const char* pemicu) {
   // LDR hanya dibaca SEKALI saat siklus dipicu, hasilnya dibagikan ke node lain.
   // Keputusan PJU terkunci sampai siklus selesai (tidak dibaca ulang saat
   // countdown/hijau), jadi PJU tidak berkedip-kedip walau cahaya berubah.
-  int bacaanLDR = digitalRead(PIN_LDR);
-  bool gelap = (bacaanLDR == LDR_GELAP);
+  // Node tanpa LDR memakai LDR node lain, atau default jika datanya tidak ada
+  uint8_t ldr = ldrDipakai();
+  bool gelap = (ldr == LDR_TIDAK_ADA) ? PJU_JIKA_LDR_TIDAK_DIKETAHUI : (ldr == 1);
+  const char* sumber = ADA_LDR ? (digitalRead(PIN_LDR) == HIGH ? "DO HIGH" : "DO LOW")
+                     : (ldr == LDR_TIDAK_ADA) ? "data LDR node lain tidak ada, pakai default"
+                     : "dari LDR node lain";
 
   catat("SIKLUS", "------------------- SIKLUS BARU -------------------");
   catat("TRIGGER", "%s", pemicu);
-  catat("LDR", "%s (DO %s) -> PJU %s selama penyeberangan (terkunci)",
-       gelap ? "GELAP" : "TERANG", bacaanLDR == HIGH ? "HIGH" : "LOW",
-       gelap ? "ON" : "OFF");
+  catat("LDR", "%s (%s) -> PJU %s selama penyeberangan (terkunci)",
+       ldr == LDR_TIDAK_ADA ? "?" : gelap ? "GELAP" : "TERANG", sumber, gelap ? "ON" : "OFF");
 
   // Durasi countdown dari CV, dikunci selama siklus & dibagikan ke node lain
   int dur = durasiDariCV();
@@ -463,6 +513,19 @@ void mulaiSiklusLokal(unsigned long sekarang, const char* pemicu) {
 
   aturSiklus(esp_random() | 1, idNode, gelap, dur, 0, sekarang); // |1 agar id tidak pernah 0
   kirimState("START", sekarang);
+}
+
+// Kondisi LDR milik node ini: 1 gelap, 0 terang, LDR_TIDAK_ADA jika node ini tanpa LDR
+uint8_t ldrSendiri() {
+  return ADA_LDR ? (digitalRead(PIN_LDR) == LDR_GELAP ? 1 : 0) : LDR_TIDAK_ADA;
+}
+
+// Kondisi LDR yang dipakai untuk PJU: milik sendiri, atau milik node lain jika node ini tanpa LDR
+// (LDR_TIDAK_ADA jika pesan node lain sudah lama tidak diterima)
+uint8_t ldrDipakai() {
+  if (ADA_LDR) return ldrSendiri();
+  if (ldrPeer != LDR_TIDAK_ADA && millis() - waktuLdrPeer < LDR_PEER_SEGAR_MS) return ldrPeer;
+  return LDR_TIDAK_ADA;
 }
 
 // Data CV dianggap segar jika diterima < CV_KEDALUWARSA_MS lalu
@@ -526,7 +589,7 @@ void tahanJikaNgebut(unsigned long sekarang) {
 // bukan saat PREPARING
 void terapkanPJU() {
   bool nyala = statusPJU && (fase == FASE_TIMER || fase == FASE_HIJAU);
-  digitalWrite(PIN_PJU, nyala ? RELAY_ON : RELAY_OFF);
+  tulisOutput(PIN_PJU, nyala ? RELAY_ON : RELAY_OFF);
 }
 
 // Tiap fase mengatur SEMUA output-nya sendiri (PILOT, PJU, 7-segment), jadi tetap benar
@@ -535,7 +598,7 @@ void gantiFase(FaseSistem baru, unsigned long sekarang) {
   fase = baru;
   switch (baru) {
     case FASE_PREP:
-      digitalWrite(PIN_PILOT, LOW);
+      tulisOutput(PIN_PILOT, LOW);
       terapkanPJU(); // PJU baru nyala di MERAH
       resetSevenSegment();
       angkaTampil = -1;
@@ -547,13 +610,13 @@ void gantiFase(FaseSistem baru, unsigned long sekarang) {
       break;
 
     case FASE_TIMER:
-      digitalWrite(PIN_PILOT, HIGH);
+      tulisOutput(PIN_PILOT, HIGH);
       terapkanPJU();
       catat("FASE", "MERAH     : countdown %d s, PJU %s", durTimer, statusPJU ? "ON" : "OFF");
       break;
 
     case FASE_HIJAU:
-      digitalWrite(PIN_PILOT, LOW);
+      tulisOutput(PIN_PILOT, LOW);
       terapkanPJU();
       resetSevenSegment();
       angkaTampil = -1;
@@ -561,7 +624,7 @@ void gantiFase(FaseSistem baru, unsigned long sekarang) {
       break;
 
     case FASE_IDLE:
-      digitalWrite(PIN_PILOT, LOW);
+      tulisOutput(PIN_PILOT, LOW);
       statusPJU = false;
       terapkanPJU(); // PJU mati, siap untuk penyeberang berikutnya
       resetSevenSegment();
@@ -602,6 +665,12 @@ void updateSiklus(unsigned long sekarang) {
 
 // Aturan saat menerima pesan dari node lain
 void prosesPesanPeer(const PesanSync& p) {
+  // Kondisi LDR node lain disimpan dari SEMUA pesan (juga saat IDLE), dipakai node tanpa LDR
+  if (p.ldr <= 1) {
+    ldrPeer = p.ldr;
+    waktuLdrPeer = millis();
+  }
+
   if (p.idSiklus == 0) return; // node lain IDLE: tidak memaksa apa pun
 
   unsigned long sekarang = millis();
@@ -653,6 +722,7 @@ void kirimState(const char* evt, unsigned long sekarang) {
   p.fase = fase;
   p.pju = statusPJU;
   p.dur = durTimer;
+  p.ldr = ldrSendiri();
   p.stempel = sekarang;
 
   if (espNowSiap) {
@@ -665,6 +735,7 @@ void kirimState(const char* evt, unsigned long sekarang) {
     pk.fase = p.fase;
     pk.pju = p.pju;
     pk.dur = p.dur;
+    pk.ldr = p.ldr;
     esp_now_send(ALAMAT_BROADCAST, (const uint8_t*)&pk, sizeof(pk));
   }
 
@@ -716,6 +787,7 @@ void mqttCallback(char* topic, byte* payload, unsigned int length) {
   p.posisiMs = doc["pos"] | 0UL;
   p.pju = doc["pju"] | false;
   p.dur = doc["dur"] | 0;
+  p.ldr = doc["ldr"] | LDR_TIDAK_ADA;
   p.stempel = millis();
   p.jalur = JALUR_MQTT;
   xQueueSend(qTerima, &p, 0);
@@ -743,6 +815,7 @@ void espNowTerima(const uint8_t* mac, const uint8_t* data, int len) {
   p.fase = pk.fase;
   p.pju = pk.pju;
   p.dur = pk.dur;
+  p.ldr = pk.ldr;
   p.stempel = millis();
   p.jalur = JALUR_ESPNOW;
 
@@ -783,6 +856,7 @@ void publishMqtt(const PesanSync& p) {
   doc["fase"] = NAMA_FASE[p.fase];
   doc["pju"]  = p.pju;
   doc["dur"]  = p.dur;
+  doc["ldr"]  = p.ldr;
   if (p.fase == FASE_TIMER) doc["sisa"] = p.dur - (int)((posisi - MS_PREP) / 1000);
 
   char buf[200];
@@ -936,9 +1010,22 @@ void updateLampu(unsigned long sekarang) {
     statusLampuKuning = false;
   }
 
-  digitalWrite(LAMPU_MERAH,  fase == FASE_TIMER ? RELAY_ON : RELAY_OFF);
-  digitalWrite(LAMPU_HIJAU,  fase == FASE_HIJAU ? RELAY_ON : RELAY_OFF);
-  digitalWrite(LAMPU_KUNING, statusLampuKuning  ? RELAY_ON : RELAY_OFF);
+  tulisOutput(LAMPU_MERAH,  fase == FASE_TIMER ? RELAY_ON : RELAY_OFF);
+  tulisOutput(LAMPU_HIJAU,  fase == FASE_HIJAU ? RELAY_ON : RELAY_OFF);
+  tulisOutput(LAMPU_KUNING, statusLampuKuning  ? RELAY_ON : RELAY_OFF);
+}
+
+// digitalWrite untuk relay & pilot. Relay yang berganti membuat lonjakan listrik yang ikut
+// terbaca di ADC piezo (deteksi palsu tiap kuning kedip), jadi waktu pergantiannya dicatat
+// dan updatePiezo mengabaikan piezo sesaat setelahnya (PIEZO_ABAIKAN_RELAY_MS).
+void tulisOutput(int pin, int level) {
+  static uint8_t levelTerakhir[40]; // 0 = belum pernah ditulis, 1 = LOW, 2 = HIGH
+  uint8_t baru = (level == HIGH) ? 2 : 1;
+  if (levelTerakhir[pin] != baru) {
+    levelTerakhir[pin] = baru;
+    waktuRelayBerubah = millis();
+  }
+  digitalWrite(pin, level);
 }
 
 // Pola buzzer:
@@ -966,6 +1053,7 @@ void setBuzzer(bool bunyi) {
   static bool statusTerakhir = false;
   if (!ADA_BUZZER || bunyi == statusTerakhir) return;
   statusTerakhir = bunyi;
+  waktuRelayBerubah = millis(); // buzzer juga bisa mengganggu ADC piezo, lihat tulisOutput
 
   if (bunyi) {
     // Bunyi: Jadikan Output lalu tarik ke LOW
@@ -1067,6 +1155,14 @@ void updatePiezo(unsigned long sekarang) {
   if (sekarang - waktuPiezoTerakhir < INTERVAL_PIEZO_MS) return;
   waktuPiezoTerakhir = sekarang;
 
+  // Relay/buzzer baru saja berganti: puncak window ini kemungkinan lonjakan listrik, bukan
+  // injakan -> dibuang (tidak memicu, tidak ikut baseline/noise, tidak tampil di sensor_live)
+  if (sekarang - waktuRelayBerubah < PIEZO_ABAIKAN_RELAY_MS) {
+    piezoPuncak = 0;
+    piezoAktif = (waktuKetukan != 0) && (sekarang - waktuKetukan < PIEZO_HOLD_MS);
+    return;
+  }
+
   float simpangan = piezoPuncak - piezoBaseline;
   if (simpangan > ambangPiezo()) {
     waktuKetukan = sekarang;
@@ -1152,11 +1248,28 @@ void kalibrasiSensor() {
   if (ambang > 4095) catat("PERINGATAN", "Ambang piezo > 4095, piezo tidak akan pernah aktif (cek wiring)");
   if (batasJarak < 10) catat("PERINGATAN", "Ada benda terlalu dekat dengan ultrasonik saat kalibrasi");
 
+  // LDR tidak dikalibrasi kode (ambang = potensiometer modul), hanya dicatat kondisinya saat boot
+  char ldrTeks[40];
+  if (ADA_LDR) {
+    bool gelap = (ldrSendiri() == 1);
+    catat("KALIBRASI", "LDR   : %s (DO %s), AO %d, ambang = potensiometer modul",
+         gelap ? "GELAP" : "TERANG", digitalRead(PIN_LDR) == HIGH ? "HIGH" : "LOW", bacaLdrAO());
+    snprintf(ldrTeks, sizeof(ldrTeks), "%s saat boot", gelap ? "GELAP" : "TERANG");
+  } else {
+    catat("KALIBRASI", "LDR   : tidak ada di node ini, PJU ikut LDR node lain");
+    strlcpy(ldrTeks, "tidak ada (ikut node lain)", sizeof(ldrTeks));
+  }
+
   // Ringkasan satu baris (retained), selalu bisa dilihat walau monitor dibuka belakangan
   kirimTopik("kalibrasi", true,
              "PIEZO: diam %.0f, noise %.1f, lonjakan maks %d -> ambang %.0f | "
-             "ULTRA: latar %.1f cm -> terdeteksi jika < %.1f cm",
-             piezoBaseline, piezoNoise, maks, ambang, jarakLatar, batasJarak);
+             "ULTRA: latar %.1f cm -> terdeteksi jika < %.1f cm | LDR: %s",
+             piezoBaseline, piezoNoise, maks, ambang, jarakLatar, batasJarak, ldrTeks);
+}
+
+// Nilai AO modul LDR (0-4095), -1 jika AO tidak disambung (PIN_LDR_AO = -1)
+int bacaLdrAO() {
+  return PIN_LDR_AO >= 0 ? analogRead(PIN_LDR_AO) : -1;
 }
 
 // Kirim pesan apa adanya ke topik penyeberangan/node/<id>/<sub> (tanpa ke Serial)
@@ -1215,15 +1328,18 @@ void kirimSensorLive(unsigned long sekarang) {
   if (!LOG_SENSOR_MQTT || sekarang - waktuTerakhir < INTERVAL_SENSOR_LIVE_MS) return;
   waktuTerakhir = sekarang;
 
+  // LDR: node tanpa LDR mengirim kondisi LDR node lain yang dipakainya (ldr_ada 0, -1 = tidak tahu)
+  uint8_t ldr = ldrDipakai();
   PesanLog lg = {};
   strlcpy(lg.sub, "sensor_live", sizeof(lg.sub));
   snprintf(lg.isi, sizeof(lg.isi),
            "{\"piezo\":%d,\"piezo_ambang\":%.0f,\"piezo_aktif\":%d,"
            "\"jarak\":%.1f,\"jarak_batas\":%.1f,\"ultra_aktif\":%d,\"echo_us\":%lu,"
-           "\"echo_isr\":%lu,\"echo_pin\":%d}",
+           "\"echo_isr\":%lu,\"ldr_ada\":%d,\"ldr_do\":%d,\"ldr_gelap\":%d,\"ldr_ao\":%d}",
            piezoLiveMaks, piezoBaseline + ambangPiezo(), piezoAktif ? 1 : 0,
            jarakCm, batasJarak, ultraDeteksi ? 1 : 0, echoTerakhirUs,
-           (unsigned long)echoIsrHitung, digitalRead(PIN_ECHO));
+           (unsigned long)echoIsrHitung, ADA_LDR, ADA_LDR ? digitalRead(PIN_LDR) : -1,
+           ldr == LDR_TIDAK_ADA ? -1 : ldr, bacaLdrAO());
   echoIsrHitung = 0;
   xQueueOverwrite(qLive, &lg);
 
@@ -1236,9 +1352,10 @@ void kirimSensorLive(unsigned long sekarang) {
 
     char isi[150];
     snprintf(isi, sizeof(isi),
-             "Piezo %4d / ambang %4.0f %s  |  Jarak %s cm / batas %5.1f cm %s",
+             "Piezo %4d / ambang %4.0f %s  |  Jarak %s cm / batas %5.1f cm %s  |  LDR %s",
              piezoLiveMaks, piezoBaseline + ambangPiezo(), piezoAktif ? "[AKTIF]" : "[  -  ]",
-             jarakTeks, batasJarak, ultraDeteksi ? "[AKTIF]" : "[  -  ]");
+             jarakTeks, batasJarak, ultraDeteksi ? "[AKTIF]" : "[  -  ]",
+             ldr == LDR_TIDAK_ADA ? "?" : ldr ? "GELAP" : "TERANG");
 
     PesanLog baris = {};
     formatBaris(baris.isi, sizeof(baris.isi), "SENSOR", isi);
@@ -1279,9 +1396,9 @@ void tesRelay() {
   catat("RELAY", "Tes relay: tiap relay ON 1 detik bergantian");
   for (int i = 0; i < 4; i++) {
     catatSerial("RELAY", "%-6s (GPIO%d) ON", namaRelay[i], pinRelay[i]);
-    digitalWrite(pinRelay[i], RELAY_ON);
+    tulisOutput(pinRelay[i], RELAY_ON);
     delay(1000);
-    digitalWrite(pinRelay[i], RELAY_OFF);
+    tulisOutput(pinRelay[i], RELAY_OFF);
     delay(300);
   }
   catat("RELAY", "Tes relay selesai");
@@ -1302,7 +1419,8 @@ void tampilkanAngka(int angka) {
   digitalWrite(DEC2_D, bitRead(satuan, 3));
 }
 
-// Fungsi Trik Biner untuk mematikan 7-Segment
+// Fungsi Trik Biner untuk mematikan 7-Segment.
+// HANYA dipakai jika LAYAR_BOLEH_BLANK = true (lihat resetSevenSegment).
 void matikanSevenSegment() {
   // Kirim sinyal biner 1111 (Angka 15) agar IC 74LS47 melakukan "BLANK"
   digitalWrite(DEC1_A, HIGH); digitalWrite(DEC1_B, HIGH);
@@ -1312,10 +1430,10 @@ void matikanSevenSegment() {
   digitalWrite(DEC2_C, HIGH); digitalWrite(DEC2_D, HIGH);
 }
 
-// State awal 7-segment yang selalu sama:
-// 1. tulis 0 (0000) ke register kedua dekoder
-// 2. lalu BLANK (1111)
+// Tampilan 7-segment di luar countdown (boot, IDLE, PREPARING, HIJAU):
+//   LAYAR_BOLEH_BLANK = false -> "00" (standby, ada arus di resistor common -> IC aman)
+//   LAYAR_BOLEH_BLANK = true  -> tulis 0 (0000) lalu BLANK (1111), perilaku lama
 void resetSevenSegment() {
   tampilkanAngka(0);
-  matikanSevenSegment();
+  if (LAYAR_BOLEH_BLANK) matikanSevenSegment();
 }

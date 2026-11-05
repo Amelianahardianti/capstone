@@ -297,7 +297,7 @@ garis_A   = (ke_frame(0, 0), ke_frame(1, 0))
 garis_B   = (ke_frame(0, JARAK_KALIBRASI_METER), ke_frame(1, JARAK_KALIBRASI_METER))
 
 # =================== 5. PARAMETER KECEPATAN ===================
-SPEED_THRESHOLD_KMH = 40
+SPEED_THRESHOLD_KMH = 20
 
 JENDELA_S        = 1.0   # kecepatan = regresi posisi selama 1 detik terakhir (meredam goyangan box)
 MIN_DURASI_S     = 0.5   # minimal 0.5 detik riwayat sebelum kecepatan ditampilkan
