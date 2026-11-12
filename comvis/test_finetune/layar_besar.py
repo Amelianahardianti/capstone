@@ -82,6 +82,14 @@ LAMPU_PADAM = (241, 244, 248)  # isi lampu sensor yang tidak menyala
 LATAR_VIDEO = (225, 231, 239)  # area video saat kamera belum tersambung / sisi kosong video
 
 
+def status_kecepatan(info):
+    """BAHAYA = status NGEBUT yang dikirim ke ESP (ngebut & tidak sempat berhenti sebelum zebra cross),
+    NGEBUT = ada kendaraan di atas batas tapi masih sempat berhenti / sudah lewat, AMAN = tidak ada."""
+    if info["status"] == "NGEBUT":
+        return "BAHAYA"
+    return "NGEBUT" if info.get("ada_ngebut") else "AMAN"
+
+
 def pudar(warna, kadar):
     """Campur warna dengan putih (kadar 0 = warna asli, 1 = putih), untuk pendar lampu."""
     return tuple(int(c + (255 - c) * kadar) for c in warna)
@@ -283,7 +291,7 @@ class LayarBesar:
             v = info.get("kecepatan_maks")
             kartu = [
                 ("KEPADATAN JALAN", info["kategori"], TEKS, "menentukan jatah menyeberang"),
-                ("KECEPATAN", info["status"], TEKS,
+                ("KECEPATAN", status_kecepatan(info), TEKS,
                  f"tertinggi {v if v is not None else '-'} km/h  •  batas {info['batas_kecepatan']} km/h"),
                 ("JATAH MENYEBERANG", f"{info['timer']} detik", TEKS,
                  "dikirim ke lampu penyeberangan" if info["mqtt_cv"] else "MQTT CV belum tersambung!"),
@@ -433,7 +441,7 @@ class LayarBesar:
         if info:
             v = info.get("kecepatan_maks")
             baris = [("Kendaraan di jalur (3 detik terakhir)", f"{info['kendaraan']}  →  {info['kategori']}"),
-                     ("Kecepatan tertinggi", f"{v if v is not None else '-'} km/h  →  {info['status']}"),
+                     ("Kecepatan tertinggi", f"{v if v is not None else '-'} km/h  →  {status_kecepatan(info)}"),
                      ("Jatah menyeberang", f"{info['timer']} detik")]
         else:
             baris = [(judul, "-") for judul in
@@ -445,8 +453,8 @@ class LayarBesar:
             g.text((x + w - 24, yy + 22), nilai, font=font(30, True), fill=TEKS, anchor="rm")
             g.line((x + 24, yy + 50, x + w - 24, yy + 50), fill=GARIS, width=1)
         mqtt_cv = info and info["mqtt_cv"]
-        g.text((x + 24, y + h - 64), "Status NGEBUT dikirim ke ESP: saat ada penyeberang, fase BERSIAP ditahan "
-               "(maks 15 detik).", font=font(20), fill=REDUP, anchor="lm")
+        g.text((x + 24, y + h - 64), "BAHAYA (ngebut & tidak sempat berhenti sebelum zebra cross) dikirim ke ESP:"
+               " alarm buzzer & BERSIAP ditahan.", font=font(18), fill=REDUP, anchor="lm")
         g.text((x + 24, y + h - 32), "MQTT CV → ESP: " + ("tersambung" if mqtt_cv else "belum tersambung"),
                font=font(20, True), fill=HIJAU if mqtt_cv else MERAH, anchor="lm")
 

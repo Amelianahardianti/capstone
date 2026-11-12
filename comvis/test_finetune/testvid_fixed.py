@@ -315,6 +315,17 @@ MIN_TITIK        = 6
 BATAS_LUAR_JALUR = 0.15  # toleransi di luar tepi jalur (fraksi lebar jalur) masih dianggap di jalan
 HAPUS_TRACK_S    = 3.0   # track tidak terlihat selama ini → laporkan kecepatan maks, lalu hapus
 
+# BAHAYA bagi penyeberang = kendaraan NGEBUT yang mendekat, belum lewat zebra cross, dan sudah TIDAK
+# SEMPAT berhenti sebelum zebra cross: jarak ke zebra < jarak henti (stopping sight distance)
+#   jarak henti = v·t_reaksi + v²/(2a)   → 40 km/jam ± 32 m, 60 km/jam ± 60 m (t_reaksi 1,5 s, a 4 m/s²)
+# NGEBUT yang masih jauh (masih sempat mengerem) atau sudah lewat zebra cross tidak dianggap bahaya.
+# Status ini yang dikirim ke ESP sebagai "NGEBUT" (alarm buzzer saat menyeberang & penahanan PREPARING).
+Y_ZEBRA_M       = JARAK_KALIBRASI_METER  # zebra cross tepat di garis kalibrasi B (garis kuning)
+LEBAR_ZEBRA_M   = 3.0   # kendaraan yang sedang di atas zebra cross tetap bahaya sampai lewat sejauh ini
+WAKTU_REAKSI_S  = 1.5   # waktu reaksi pengemudi (lebih konservatif: 2,5 s)
+PERLAMBATAN_MS2 = 4.0   # perlambatan pengereman (lebih konservatif: 3,4 m/s²)
+MARGIN_HENTI_M  = 5.0   # jarak aman tambahan
+
 # Kategori kepadatan = jumlah kendaraan di jalur yang dikalibrasi.
 # Panjang countdown penyeberang (detik) ditentukan di sini dan dikirim ke ESP32 lewat jalan/status;
 # ESP32 menampilkannya di 7-segment 2 digit (maks 99). NGEBUT tidak mengubah angka ini: ESP32
@@ -349,12 +360,25 @@ new_frame_time  = 0
 
 
 def kecepatan_regresi(riwayat):
-    """Kemiringan least-squares posisi (m) terhadap waktu (s) → km/jam.
+    """Kemiringan least-squares posisi (m) terhadap waktu (s) → km/jam, BERTANDA:
+    positif = Y bertambah = mendekati kamera & zebra cross, negatif = menjauh.
     Memakai semua titik di jendela, jadi jauh lebih tahan goyangan box daripada selisih 2 titik."""
     t = np.array([p[0] for p in riwayat])
     y = np.array([p[1] for p in riwayat])
     t = t - t.mean()
-    return abs(float((t * (y - y.mean())).sum() / (t * t).sum())) * 3.6
+    return float((t * (y - y.mean())).sum() / (t * t).sum()) * 3.6
+
+
+def jarak_henti(kecepatan_kmh):
+    """Jarak (m) yang dibutuhkan pengemudi untuk bereaksi lalu mengerem sampai berhenti."""
+    v = kecepatan_kmh / 3.6
+    return v * WAKTU_REAKSI_S + v * v / (2 * PERLAMBATAN_MS2)
+
+
+def membahayakan(kecepatan_kmh, mendekat, pos_y):
+    """Kendaraan NGEBUT ini mendekat, belum lewat zebra cross, dan sudah tidak sempat berhenti sebelumnya."""
+    jarak_zebra = Y_ZEBRA_M - pos_y  # > 0 = belum sampai zebra cross
+    return mendekat and -LEBAR_ZEBRA_M < jarak_zebra < jarak_henti(kecepatan_kmh) + MARGIN_HENTI_M
 
 
 # Jendela tampilan (layar besar): video + hasil CV + lampu sensor node A & B dari MQTT.
@@ -427,6 +451,7 @@ while True:
 
     kepadatan  = 0
     ada_ngebut = False
+    ada_bahaya = False          # ada kendaraan ngebut yang tidak sempat berhenti sebelum zebra cross
     kecepatan_tertinggi = None  # km/h tertinggi di frame ini (untuk tampilan)
     id_ngebut  = set()          # track yang NGEBUT di frame ini (untuk perekam)
 
@@ -478,37 +503,43 @@ while True:
                 riwayat.popleft()
 
             if len(riwayat) >= MIN_TITIK and riwayat[-1][0] - riwayat[0][0] >= MIN_DURASI_S:
-                td["kecepatan"] = round(kecepatan_regresi(riwayat))
+                kecepatan_bertanda = kecepatan_regresi(riwayat)
+                td["kecepatan"] = round(abs(kecepatan_bertanda))
+                td["mendekat"]  = kecepatan_bertanda > 0
                 td["maks"]      = max(td["maks"] or 0, td["kecepatan"])
                 td["total_kec"] += td["kecepatan"]
                 td["jumlah_kec"] += 1
 
             kecepatan_kmh = td["kecepatan"]
             is_ngebut     = kecepatan_kmh is not None and kecepatan_kmh > SPEED_THRESHOLD_KMH
+            is_bahaya     = is_ngebut and membahayakan(kecepatan_kmh, td.get("mendekat", False), float(pos_y))
             if is_ngebut:
                 ada_ngebut = True
                 id_ngebut.add(track_id)
+            if is_bahaya:
+                ada_bahaya = True
             if kecepatan_kmh is not None:
                 kecepatan_tertinggi = max(kecepatan_tertinggi or 0, kecepatan_kmh)
 
+            # Merah = BAHAYA, oranye = ngebut tapi masih sempat berhenti / sudah lewat, hijau = normal
             if kecepatan_kmh is None:
                 color, spd_label = (150, 150, 150), "mengukur..."
             else:
-                color     = (0, 0, 255) if is_ngebut else (0, 255, 0)
+                color     = (0, 0, 255) if is_bahaya else (0, 165, 255) if is_ngebut else (0, 255, 0)
                 spd_label = f"{kecepatan_kmh} km/h"
 
             x1, y1 = int(cx - bw / 2), int(cy - bh / 2)
             x2, y2 = int(cx + bw / 2), int(cy + bh / 2)
-            cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
+            cv2.rectangle(frame, (x1, y1), (x2, y2), color, 3 if is_bahaya else 2)
             cv2.putText(frame, f"ID:{track_id} {model.names[cls]} | {spd_label}",
                         (x1, y1 - 8), cv2.FONT_HERSHEY_SIMPLEX, 0.45, color, 1)
 
             if is_ngebut:
-                cv2.putText(frame, "NGEBUT!", (x1, y1 - 24),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 255), 2)
+                cv2.putText(frame, "BAHAYA!" if is_bahaya else "NGEBUT", (x1, y1 - 24),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 2)
 
-    # ---- Debounce NGEBUT ----
-    ngebut_counter = min(ngebut_counter + 2, NGEBUT_DEBOUNCE_FRAMES + 2) if ada_ngebut \
+    # ---- Debounce status yang dikirim ke ESP: hanya kendaraan BAHAYA, bukan semua yang ngebut ----
+    ngebut_counter = min(ngebut_counter + 2, NGEBUT_DEBOUNCE_FRAMES + 2) if ada_bahaya \
                      else max(ngebut_counter - 1, 0)
     status_jalan   = "NGEBUT" if ngebut_counter >= NGEBUT_DEBOUNCE_FRAMES else "AMAN"
 
@@ -592,7 +623,7 @@ while True:
         cv2.line(frame, geser(penggaris[0][0]), geser(penggaris[-1][0]), (90, 90, 90), 1)
         cv2.line(frame, geser(penggaris[0][1]), geser(penggaris[-1][1]), (90, 90, 90), 1)
 
-    for (p, q), nama, warna in [(garis_A, "A", (255, 120, 0)), (garis_B, "B", (0, 210, 210))]:
+    for (p, q), nama, warna in [(garis_A, "A", (255, 120, 0)), (garis_B, "B / ZEBRA", (0, 210, 210))]:
         cv2.line(frame, geser(p), geser(q), warna, 1)
         cv2.putText(frame, nama, (q[0] - roi_left + 5, q[1] - roi_top + 4),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.45, warna, 1)
@@ -612,7 +643,8 @@ while True:
     key = layar.tampilkan(original_frame, {
         "kendaraan"      : kepadatan_halus,  # hanya ditampilkan di halaman ADMIN
         "kategori"       : kategori,
-        "status"         : status_jalan,
+        "status"         : status_jalan,     # NGEBUT di sini = BAHAYA (lihat Y_ZEBRA_M)
+        "ada_ngebut"     : ada_ngebut,       # ada kendaraan > batas, berbahaya atau tidak
         "timer"          : target_timer,
         "kecepatan_maks" : kecepatan_tertinggi,
         "batas_kecepatan": SPEED_THRESHOLD_KMH,
