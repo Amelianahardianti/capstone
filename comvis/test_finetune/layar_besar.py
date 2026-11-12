@@ -190,6 +190,8 @@ class LayarBesar:
         elif tag == "SYNC" and isi.startswith("Ikut siklus"):
             asal = re.search(r"dari node (\S+)", isi)
             n["kejadian"].appendleft(f"{jam}   Ikut siklus dari node {asal[1] if asal else '?'}")
+        elif tag == "BAHAYA" and isi.startswith("Kendaraan"):
+            n["kejadian"].appendleft(f"{jam}   Ngebut saat menyeberang → buzzer peringatan")
         elif tag == "TAHAN":
             n["kejadian"].appendleft(f"{jam}   " + ("Kendaraan ngebut → lampu ditahan"
                                                      if isi.startswith("Kendaraan") else "Penahanan dilepas"))

@@ -36,7 +36,7 @@ PIEZO_AMBANG_WAJAR = 1500   # threshold di atas ini = kalibrasi saat boot tergan
 LEBAR_ITEM, LEBAR_NODE = 13, 36   # LEBAR_NODE = maksimum, mengecil kalau terminal sempit
 
 # Kategori log ESP yang ikut masuk riwayat (SENSOR, COUNTDOWN, dll. terlalu sering)
-LOG_PENTING = ("TRIGGER", "LOLOS", "TAHAN", "PERINGATAN", "FASE", "BOOT", "WIFI")
+LOG_PENTING = ("TRIGGER", "LOLOS", "TAHAN", "BAHAYA", "PERINGATAN", "FASE", "BOOT", "WIFI")
 
 os.system("")  # aktifkan warna ANSI di terminal Windows
 HIJAU, MERAH, KUNING, ABU, TEBAL, RESET = "\033[92m", "\033[91m", "\033[93m", "\033[90m", "\033[1m", "\033[0m"

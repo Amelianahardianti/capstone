@@ -19,8 +19,9 @@
 //              panjang 5 detik (tanda trigger diterima) lalu diam 1 detik,
 //              countdown belum jalan. Ditahan selama CV melaporkan NGEBUT (maks 15 s).
 //   3. TIMER : Merah nyala, PILOT nyala, PJU sesuai LDR, 7-segment N -> 0
-//              (N dari CV, default 15), buzzer bunyi. LDR dibaca oleh node yang
-//              tombolnya ditekan, hasilnya (PJU on/off) dibagikan ke node lain.
+//              (N dari CV, default 15), buzzer bunyi. Selama CV melaporkan NGEBUT, buzzer
+//              bunyi TERUS sebagai peringatan bahaya bagi penyeberang (ALARM_NGEBUT_SAAT_MENYEBERANG).
+//              LDR dibaca oleh node yang tombolnya ditekan, hasilnya (PJU on/off) dibagikan ke node lain.
 //              Node tanpa LDR (ADA_LDR=0) memakai kondisi LDR yang dikirim node lain.
 //   4. HIJAU : (setelah countdown habis) Hijau nyala 7 detik, Kuning mati.
 //   -> kembali ke IDLE (PJU dimatikan, kuning kedip lagi).
@@ -202,6 +203,9 @@ const unsigned long INTERVAL_SENSOR_LIVE_MS = 500;
 const unsigned long DURASI_PREPARING_MS = 6000;
 // Buzzer panjang berhenti sebentar sebelum countdown, agar beep countdown terdengar terpisah
 const unsigned long BUZZER_JEDA_PREP_MS = 1000;
+// true = saat countdown menyeberang (TIMER) dan CV melaporkan NGEBUT, buzzer bunyi terus (bukan
+// beep countdown) sebagai peringatan ada kendaraan yang membahayakan penyeberang
+const bool ALARM_NGEBUT_SAAT_MENYEBERANG = true;
 
 // Posisi siklus (ms sejak trigger), dengan N = durasi countdown siklus ini:
 //   0 .. MS_PREP          -> PREPARING
@@ -1032,11 +1036,24 @@ void tulisOutput(int pin, int level) {
 // PREPARING : bunyi panjang (tanda trigger), berhenti BUZZER_JEDA_PREP_MS sebelum countdown
 // TIMER sisa 15-4: bunyi 500 ms, diam 500 ms (1 beep per detik)
 // TIMER sisa 3-0 : 4 beep cepat per detik (bunyi 125 ms, diam 125 ms)
+// TIMER + CV melaporkan NGEBUT: bunyi TERUS (peringatan bahaya), menggantikan beep countdown
 // Ikut posisi siklus, jadi bunyi kedua node juga sinkron.
 void updateBuzzer(unsigned long sekarang) {
+  static bool bahayaTerakhir = false;
+  bool bahaya = ALARM_NGEBUT_SAAT_MENYEBERANG && fase == FASE_TIMER && cvSegar() && cvNgebut;
+  if (bahaya != bahayaTerakhir) {
+    bahayaTerakhir = bahaya;
+    if (ADA_BUZZER) {
+      catat("BAHAYA", bahaya ? "Kendaraan NGEBUT saat menyeberang -> buzzer peringatan (bunyi terus)"
+                            : "Peringatan selesai, buzzer kembali ke pola countdown");
+    }
+  }
+
   bool bunyi = false;
   if (fase == FASE_PREP) {
     bunyi = (sekarang - waktuMulaiSiklus) < (MS_PREP - BUZZER_JEDA_PREP_MS);
+  } else if (bahaya) {
+    bunyi = true;
   } else if (fase == FASE_TIMER) {
     unsigned long posisi = (sekarang - waktuMulaiSiklus - MS_PREP) % 1000; // 0-999 ms di detik ini
     if (angkaTampil >= 4) {
