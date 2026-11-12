@@ -14,6 +14,7 @@ import paho.mqtt.client as mqtt
 from ultralytics import YOLO
 
 from layar_besar import LayarBesar
+from perekam_data import PerekamData
 
 # ===============================================================
 # SMART SAFE WALKING PATH — Final Edge CV Module v8 (perbaikan dari v7)
@@ -44,6 +45,9 @@ from layar_besar import LayarBesar
 # Tampilan: layar_besar.py (untuk layar besar lewat HDMI) — video + hasil CV, dan lampu sensor
 # node A & B dari MQTT. F = layar penuh, Q = keluar, SPASI = simulasi countdown lokal,
 # A = halaman ADMIN (ubah batas kecepatan & ambang kepadatan saat program jalan).
+#
+# Perekam data: perekam_data.py (REKAM_DATA) mencatat CSV per kendaraan, per menit, dan kejadian ESP
+# ke data_rekaman/ sebagai bahan analisis pola lalu lintas. Tidak mengubah keputusan sistem.
 #
 # Pemakaian: python testvid_fixed.py            → RTSP kamera
 #            python testvid_fixed.py video.mp4  → file video (untuk uji ulang)
@@ -303,7 +307,7 @@ garis_A   = (ke_frame(0, 0), ke_frame(1, 0))
 garis_B   = (ke_frame(0, JARAK_KALIBRASI_METER), ke_frame(1, JARAK_KALIBRASI_METER))
 
 # =================== 5. PARAMETER KECEPATAN ===================
-SPEED_THRESHOLD_KMH = 20
+SPEED_THRESHOLD_KMH = 40  # demo kasus ngebut: turunkan sementara lewat halaman ADMIN (tombol A)
 
 JENDELA_S        = 1.0   # kecepatan = regresi posisi selama 1 detik terakhir (meredam goyangan box)
 MIN_DURASI_S     = 0.5   # minimal 0.5 detik riwayat sebelum kecepatan ditampilkan
@@ -324,6 +328,7 @@ KEPADATAN_JENDELA_S = 3.0  # kepadatan = nilai TERBESAR dalam 3 detik terakhir (
 
 # =================== 6. STRUKTUR DATA ===================
 track_data = {}
+REKAM_DATA = True  # catat CSV ke data_rekaman/ (perekam_data.py) untuk analisis pola lalu lintas
 
 # Debounce NGEBUT
 NGEBUT_DEBOUNCE_FRAMES = 8
@@ -359,6 +364,7 @@ layar = LayarBesar(pengaturan={
     "padat_sedang"   : PADAT_SEDANG_MIN,
     "padat_padat"    : PADAT_PADAT_MIN,
 })
+perekam = PerekamData(is_live) if REKAM_DATA else None
 
 # =================== 7. LOOP UTAMA ===================
 terakhir_frame = time.time()
@@ -422,6 +428,7 @@ while True:
     kepadatan  = 0
     ada_ngebut = False
     kecepatan_tertinggi = None  # km/h tertinggi di frame ini (untuk tampilan)
+    id_ngebut  = set()          # track yang NGEBUT di frame ini (untuk perekam)
 
     if results[0].boxes.id is not None:
         boxes     = results[0].boxes.xywh.cpu().numpy()
@@ -445,14 +452,23 @@ while True:
             td = track_data.get(track_id)
             if td is None or td["epoch"] != epoch:
                 # Track baru, atau timeline putus (reconnect) → riwayat waktu lama tidak bisa dipakai
+                if td is not None and perekam:
+                    perekam.kendaraan_selesai(track_id, td, SPEED_THRESHOLD_KMH)
                 td = track_data[track_id] = {
-                    "riwayat"  : deque(),   # (timestamp kamera, posisi Y meter)
-                    "epoch"    : epoch,
-                    "kecepatan": None,
-                    "maks"     : None,
-                    "kelas"    : model.names[cls],
+                    "riwayat"   : deque(),   # (timestamp kamera, posisi Y meter)
+                    "epoch"     : epoch,
+                    "kecepatan" : None,
+                    "maks"      : None,
+                    "kelas"     : model.names[cls],
+                    "mulai"     : now,       # untuk perekam: kapan pertama terlihat,
+                    "y_awal"    : float(pos_y),  # posisi pertama,
+                    "total_kec" : 0.0,       # dan jumlah semua kecepatan terukur (rata-rata)
+                    "jumlah_kec": 0,
                 }
+                if perekam:
+                    perekam.kendaraan_baru(now)
             td["terlihat"] = now
+            td["y_akhir"]  = float(pos_y)
 
             # Box terpotong tepi bawah frame → titik bawahnya bukan lagi kontak ban, jangan dipakai
             riwayat = td["riwayat"]
@@ -464,11 +480,14 @@ while True:
             if len(riwayat) >= MIN_TITIK and riwayat[-1][0] - riwayat[0][0] >= MIN_DURASI_S:
                 td["kecepatan"] = round(kecepatan_regresi(riwayat))
                 td["maks"]      = max(td["maks"] or 0, td["kecepatan"])
+                td["total_kec"] += td["kecepatan"]
+                td["jumlah_kec"] += 1
 
             kecepatan_kmh = td["kecepatan"]
             is_ngebut     = kecepatan_kmh is not None and kecepatan_kmh > SPEED_THRESHOLD_KMH
             if is_ngebut:
                 ada_ngebut = True
+                id_ngebut.add(track_id)
             if kecepatan_kmh is not None:
                 kecepatan_tertinggi = max(kecepatan_tertinggi or 0, kecepatan_kmh)
 
@@ -526,6 +545,8 @@ while True:
         td = track_data.pop(tid)
         if td["maks"] is not None:
             print(f"[SPEED] ID {tid} ({td['kelas']}): maks {td['maks']} km/h")
+        if perekam:
+            perekam.kendaraan_selesai(tid, td, SPEED_THRESHOLD_KMH)
 
     # =================== 9. PUBLISH MQTT ===================
     # Format dibaca mqttCallback() di main.cpp: "timer" (detik) & "status" (NGEBUT/AMAN)
@@ -546,6 +567,10 @@ while True:
     else:
         fps_realtime = 0
     prev_frame_time = new_frame_time
+
+    if perekam:
+        perekam.frame(now, kepadatan, id_ngebut, status_jalan, kategori, target_timer,
+                      SPEED_THRESHOLD_KMH, fps_realtime)
 
     # 1. Menampilkan FPS asli dari aliran RTSP (warna putih)
     cv2.putText(frame, f"RTSP: {int(video_fps)} FPS", (w_roi - 200, 30),
@@ -606,6 +631,10 @@ while True:
 for tid, td in track_data.items():
     if td["maks"] is not None:
         print(f"[SPEED] ID {tid} ({td['kelas']}): maks {td['maks']} km/h")
+    if perekam:
+        perekam.kendaraan_selesai(tid, td, SPEED_THRESHOLD_KMH)
+if perekam:
+    perekam.tutup()
 reader.stop()
 layar.tutup()
 client.loop_stop()
