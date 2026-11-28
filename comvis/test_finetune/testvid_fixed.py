@@ -176,11 +176,15 @@ class FrameReader:
         return self
 
     def _loop(self):
+        menyambung = False  # True sejak putus terdeteksi sampai frame pertama diterima lagi (hanya untuk log)
+        t_putus = 0.0
         while self.running:
             if not self.cap.grab():
                 if not self.live:
                     break  # file habis
                 print("[WARNING] Sinyal RTSP terputus! Menyambung ulang...")
+                if not menyambung:
+                    menyambung, t_putus = True, time.time()
                 self.cap.release()
                 time.sleep(1)
                 self.cap = buka_video(self.src, self.live)
@@ -193,6 +197,11 @@ class FrameReader:
             ok, frame = self.cap.retrieve()
             if not ok:
                 continue
+            if menyambung:
+                # Log uji Bab 5 (U5): stream benar-benar kembali menerima frame setelah reconnect
+                print(f"[INFO] Stream tersambung kembali: frame pertama diterima "
+                      f"({t_terima - t_putus:.1f} s sejak putus terdeteksi).")
+                menyambung = False
 
             # PTS harus selalu naik dengan selisih wajar; kalau tidak, timeline dianggap putus
             if self.use_pts and self.last_pts is not None and not (0 < pts - self.last_pts < 1.0):

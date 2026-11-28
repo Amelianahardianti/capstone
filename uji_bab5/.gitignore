@@ -1,0 +1,4 @@
+# Hasil uji (log, CSV) tidak di-commit otomatis; dikirim terpisah untuk dianalisis.
+hasil/*
+!hasil/.gitkeep
+__pycache__/

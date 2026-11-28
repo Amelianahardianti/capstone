@@ -127,6 +127,7 @@ class LayarBesar:
         self.node    = {nid: _node_baru() for nid in NODE_TAMPIL}
         self.info    = None    # ringkasan CV terbaru dari testvid_fixed.py
         self.t_frame = 0.0     # kapan frame kamera terakhir diterima
+        self.frame_terakhir = None  # ditampilkan ulang saat layar diperbarui tanpa frame baru
         self.layar_penuh   = LAYAR_PENUH_SAAT_MULAI
         self.jendela_dibuat = False
 
@@ -457,7 +458,14 @@ class LayarBesar:
         kanvas = panel.copy()
         if frame is not None:
             self.t_frame = time.time()
-            self._tempel_video(kanvas, frame, KOTAK_VIDEO_ADMIN if halaman == "admin" else KOTAK_VIDEO)
+            self.frame_terakhir = frame
+        elif time.time() - self.t_frame > KAMERA_BASI_S:
+            self.frame_terakhir = None  # kamera terputus → tampilkan pesan "Kamera terputus"
+        # Layar juga diperbarui saat frame baru belum datang (jam & lampu sensor): pakai frame
+        # terakhir agar video tidak berkedip abu-abu
+        if self.frame_terakhir is not None:
+            self._tempel_video(kanvas, self.frame_terakhir,
+                               KOTAK_VIDEO_ADMIN if halaman == "admin" else KOTAK_VIDEO)
         return kanvas
 
     def _tempel_video(self, kanvas, frame, kotak):

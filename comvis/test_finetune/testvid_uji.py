@@ -85,7 +85,7 @@ uji_siklus   = {}   # id siklus → {"mulai", "node": {id node: waktu pertama te
 uji_hitung   = {"offline": 0, "reset": 0, "sync_ok": 0, "sync_gagal": 0, "rtsp_putus": 0}
 uji_terakhir = deque(maxlen=7)  # kejadian terakhir untuk panel
 
-POLA_LOG_ESP = re.compile(r"\[\S+ [\d:]+\] (\S+)\s*\| (.*)")  # "[A 00:01:23] FASE      | pesan"
+POLA_LOG_ESP = re.compile(r"\[\S+ [\d:.]+\] (\S+)\s*\| (.*)")  # "[A 00:01:23] FASE      | pesan"
 
 
 def fmt_durasi(s):
