@@ -26,8 +26,8 @@ from PIL import Image, ImageDraw, ImageFont
 # Ke layar besar: geser jendela ke layar HDMI lalu tekan F (layar penuh, F lagi untuk keluar),
 # atau pilih "Duplicate" / "Second screen only" di Windows (Win+P). Q atau tombol X = keluar.
 #
-# Halaman ADMIN (tombol A, klik mouse): ubah batas kecepatan NGEBUT & ambang kepadatan CV saat
-# program jalan, model tidak berhenti. Untuk demo ke pengunjung (mis. batas diturunkan agar kendaraan
+# Halaman ADMIN (tombol A, klik mouse): ubah batas kecepatan NGEBUT & rentang durasi menyeberang
+# (minimum–maksimum) saat program jalan, model tidak berhenti. Untuk demo ke pengunjung (mis. batas diturunkan agar kendaraan
 # CCTV Teknik yang pelan tetap terhitung NGEBUT). Nilai kembali ke awal saat program dijalankan ulang.
 # ===============================================================
 
@@ -55,8 +55,8 @@ LEBAR_KANAN = LEBAR - X_KANAN - M
 # Halaman ADMIN: (kunci, judul, keterangan, satuan, langkah, minimum, maksimum)
 PENGATURAN_ADMIN = [
     ("batas_kecepatan", "Batas kecepatan", "kendaraan di atas batas ini dianggap NGEBUT", "km/h", 5, 5, 120),
-    ("padat_sedang", "Kepadatan SEDANG", "mulai dari jumlah kendaraan ini", "kendaraan", 1, 1, 29),
-    ("padat_padat", "Kepadatan PADAT", "mulai dari jumlah kendaraan ini", "kendaraan", 1, 2, 30),
+    ("timer_min", "Durasi menyeberang minimum", "saat jalan paling sepi menurut data", "detik", 1, 5, 98),
+    ("timer_max", "Durasi menyeberang maksimum", "saat jalan paling ramai menurut data", "detik", 1, 6, 99),
 ]
 ADMIN_KIRI  = (M, 104, 920, TINGGI - 104 - M)                       # kartu pengaturan: x, y, lebar, tinggi
 ADMIN_KANAN = (2 * M + 920, 104, LEBAR - 3 * M - 920, TINGGI - 104 - M)  # kartu pratinjau
@@ -83,11 +83,17 @@ LATAR_VIDEO = (225, 231, 239)  # area video saat kamera belum tersambung / sisi 
 
 
 def status_kecepatan(info):
-    """BAHAYA = status NGEBUT yang dikirim ke ESP (ngebut & tidak sempat berhenti sebelum zebra cross),
-    NGEBUT = ada kendaraan di atas batas tapi masih sempat berhenti / sudah lewat, AMAN = tidak ada."""
-    if info["status"] == "NGEBUT":
-        return "BAHAYA"
-    return "NGEBUT" if info.get("ada_ngebut") else "AMAN"
+    """Tampilkan status AMAN/NGEBUT yang sama dengan keluaran CV ke mikrokontroler."""
+    return "NGEBUT" if info["status"] == "NGEBUT" else "AMAN"
+
+
+def keterangan_durasi(info):
+    """Dasar jatah menyeberang: lebih ramai dari berapa persen data rekaman, dan dari kondisi live atau
+    pola jam (cadangan sesaat setelah program nyala / kamera tersambung ulang)."""
+    k = info.get("keputusan")
+    if not k or k["p"] is None:
+        return "belum ada rekaman → durasi minimum"
+    return f"lebih ramai dari {k['p'] * 100:.0f}% rekaman  •  {k['dasar']}"
 
 
 def pudar(warna, kadar):
@@ -125,7 +131,7 @@ def _node_baru():
 
 class LayarBesar:
     def __init__(self, pakai_kamera=True, pengaturan=None, broker=MQTT_BROKER, port=MQTT_PORT):
-        """pengaturan: nilai awal halaman ADMIN {"batas_kecepatan", "padat_sedang", "padat_padat"}.
+        """pengaturan: nilai awal halaman ADMIN {"batas_kecepatan", "timer_min", "timer_max"}.
         testvid_fixed.py membaca layar.pengaturan tiap frame. None = halaman ADMIN tidak tersedia."""
         self.pakai_kamera = pakai_kamera
         self.pengaturan      = dict(pengaturan) if pengaturan else None
@@ -198,8 +204,6 @@ class LayarBesar:
         elif tag == "SYNC" and isi.startswith("Ikut siklus"):
             asal = re.search(r"dari node (\S+)", isi)
             n["kejadian"].appendleft(f"{jam}   Ikut siklus dari node {asal[1] if asal else '?'}")
-        elif tag == "BAHAYA" and isi.startswith("Kendaraan"):
-            n["kejadian"].appendleft(f"{jam}   Ngebut saat menyeberang → buzzer peringatan")
         elif tag == "TAHAN":
             n["kejadian"].appendleft(f"{jam}   " + ("Kendaraan ngebut → lampu ditahan"
                                                      if isi.startswith("Kendaraan") else "Penahanan dilepas"))
@@ -290,7 +294,7 @@ class LayarBesar:
         if info:
             v = info.get("kecepatan_maks")
             kartu = [
-                ("KEPADATAN JALAN", info["kategori"], TEKS, "menentukan jatah menyeberang"),
+                ("KEPADATAN JALAN", info["kategori"], TEKS, keterangan_durasi(info)),
                 ("KECEPATAN", status_kecepatan(info), TEKS,
                  f"tertinggi {v if v is not None else '-'} km/h  •  batas {info['batas_kecepatan']} km/h"),
                 ("JATAH MENYEBERANG", f"{info['timer']} detik", TEKS,
@@ -388,11 +392,11 @@ class LayarBesar:
         if aksi[0] == "ubah":
             (kunci, judul, _, satuan, langkah, minimum, maksimum), arah = aksi[1], aksi[2]
             nilai = min(maksimum, max(minimum, self.pengaturan[kunci] + arah * langkah))
-            # Ambang PADAT harus selalu di atas ambang SEDANG
-            if kunci == "padat_sedang":
-                nilai = min(nilai, self.pengaturan["padat_padat"] - 1)
-            elif kunci == "padat_padat":
-                nilai = max(nilai, self.pengaturan["padat_sedang"] + 1)
+            # Durasi maksimum harus selalu di atas durasi minimum
+            if kunci == "timer_min":
+                nilai = min(nilai, self.pengaturan["timer_max"] - 1)
+            elif kunci == "timer_max":
+                nilai = max(nilai, self.pengaturan["timer_min"] + 1)
             if nilai != self.pengaturan[kunci]:
                 self.pengaturan[kunci] = nilai
                 print(f"[ADMIN] {judul} = {nilai} {satuan}")
@@ -440,12 +444,13 @@ class LayarBesar:
         self._gambar_kosong_video(g, KOTAK_VIDEO_ADMIN)
         if info:
             v = info.get("kecepatan_maks")
-            baris = [("Kendaraan di jalur (3 detik terakhir)", f"{info['kendaraan']}  →  {info['kategori']}"),
+            baris = [("Kendaraan di jalur (rata-rata terkini)",
+                      f"{info['kepadatan_live']:.1f}  →  {info['kategori']}"),
                      ("Kecepatan tertinggi", f"{v if v is not None else '-'} km/h  →  {status_kecepatan(info)}"),
-                     ("Jatah menyeberang", f"{info['timer']} detik")]
+                     ("Jatah menyeberang", f"{info['timer']} detik  ({info['keputusan']['dasar']})")]
         else:
             baris = [(judul, "-") for judul in
-                     ("Kendaraan di jalur (3 detik terakhir)", "Kecepatan tertinggi", "Jatah menyeberang")]
+                     ("Kendaraan di jalur (rata-rata terkini)", "Kecepatan tertinggi", "Jatah menyeberang")]
         yb = KOTAK_VIDEO_ADMIN[1] + KOTAK_VIDEO_ADMIN[3] + 28
         for i, (label, nilai) in enumerate(baris):
             yy = yb + i * 62
@@ -453,8 +458,8 @@ class LayarBesar:
             g.text((x + w - 24, yy + 22), nilai, font=font(30, True), fill=TEKS, anchor="rm")
             g.line((x + 24, yy + 50, x + w - 24, yy + 50), fill=GARIS, width=1)
         mqtt_cv = info and info["mqtt_cv"]
-        g.text((x + 24, y + h - 64), "BAHAYA (ngebut & tidak sempat berhenti sebelum zebra cross) dikirim ke ESP:"
-               " alarm buzzer & BERSIAP ditahan.", font=font(18), fill=REDUP, anchor="lm")
+        g.text((x + 24, y + h - 64), "NGEBUT dikirim ke ESP:"
+               " BERSIAP ditahan.", font=font(18), fill=REDUP, anchor="lm")
         g.text((x + 24, y + h - 32), "MQTT CV → ESP: " + ("tersambung" if mqtt_cv else "belum tersambung"),
                font=font(20, True), fill=HIJAU if mqtt_cv else MERAH, anchor="lm")
 

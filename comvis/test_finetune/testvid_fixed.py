@@ -15,6 +15,7 @@ from ultralytics import YOLO
 
 from layar_besar import LayarBesar
 from perekam_data import PerekamData
+from pola_lalu_lintas import KepadatanLive, PolaLaluLintas, spesifikasi_area_kepadatan
 
 # ===============================================================
 # SMART SAFE WALKING PATH — Final Edge CV Module v8 (perbaikan dari v7)
@@ -44,10 +45,14 @@ from perekam_data import PerekamData
 #
 # Tampilan: layar_besar.py (untuk layar besar lewat HDMI) — video + hasil CV, dan lampu sensor
 # node A & B dari MQTT. F = layar penuh, Q = keluar, SPASI = simulasi countdown lokal,
-# A = halaman ADMIN (ubah batas kecepatan & ambang kepadatan saat program jalan).
+# A = halaman ADMIN (ubah batas kecepatan & rentang durasi menyeberang saat program jalan).
 #
 # Perekam data: perekam_data.py (REKAM_DATA) mencatat CSV per kendaraan, per menit, dan kejadian ESP
-# ke data_rekaman/ sebagai bahan analisis pola lalu lintas. Tidak mengubah keputusan sistem.
+# ke data_rekaman/. Rekaman ini dipelajari pola_lalu_lintas.py setiap program dijalankan.
+#
+# Durasi menyeberang (jalan/status "timer"): TIDAK lagi dari ambang tetap (2/4 kendaraan → 15/20/25 s),
+# tetapi dari kondisi live yang diskalakan terhadap data rekaman lokasi (lihat pola_lalu_lintas.py),
+# dibatasi TIMER_MIN–TIMER_MAX. Sepi → cepat, ramai → lama; naik cepat, turun pelan.
 #
 # Pemakaian: python testvid_fixed.py            → RTSP kamera
 #            python testvid_fixed.py video.mp4  → file video (untuk uji ulang)
@@ -313,29 +318,35 @@ JENDELA_S        = 1.0   # kecepatan = regresi posisi selama 1 detik terakhir (m
 MIN_DURASI_S     = 0.5   # minimal 0.5 detik riwayat sebelum kecepatan ditampilkan
 MIN_TITIK        = 6
 BATAS_LUAR_JALUR = 0.15  # toleransi di luar tepi jalur (fraksi lebar jalur) masih dianggap di jalan
+BATAS_JAUH_KEPADATAN_FRAC = 145.0 / 720.0  # batas area hitung manual; tidak membatasi tracking/kecepatan
 HAPUS_TRACK_S    = 3.0   # track tidak terlihat selama ini → laporkan kecepatan maks, lalu hapus
 
-# BAHAYA bagi penyeberang = kendaraan NGEBUT yang mendekat, belum lewat zebra cross, dan sudah TIDAK
+# Pemicu status NGEBUT = kendaraan di atas ambang kecepatan yang mendekat, belum lewat zebra cross, dan sudah TIDAK
 # SEMPAT berhenti sebelum zebra cross: jarak ke zebra < jarak henti (stopping sight distance)
 #   jarak henti = v·t_reaksi + v²/(2a)   → 40 km/jam ± 32 m, 60 km/jam ± 60 m (t_reaksi 1,5 s, a 4 m/s²)
 # NGEBUT yang masih jauh (masih sempat mengerem) atau sudah lewat zebra cross tidak dianggap bahaya.
-# Status ini yang dikirim ke ESP sebagai "NGEBUT" (alarm buzzer saat menyeberang & penahanan PREPARING).
+# Status keluaran GUI dan ESP memakai nama "NGEBUT" setelah debounce (penahanan PREPARING).
 Y_ZEBRA_M       = JARAK_KALIBRASI_METER  # zebra cross tepat di garis kalibrasi B (garis kuning)
 LEBAR_ZEBRA_M   = 3.0   # kendaraan yang sedang di atas zebra cross tetap bahaya sampai lewat sejauh ini
 WAKTU_REAKSI_S  = 1.5   # waktu reaksi pengemudi (lebih konservatif: 2,5 s)
 PERLAMBATAN_MS2 = 4.0   # perlambatan pengereman (lebih konservatif: 3,4 m/s²)
 MARGIN_HENTI_M  = 5.0   # jarak aman tambahan
 
-# Kategori kepadatan = jumlah kendaraan di jalur yang dikalibrasi.
-# Panjang countdown penyeberang (detik) ditentukan di sini dan dikirim ke ESP32 lewat jalan/status;
-# ESP32 menampilkannya di 7-segment 2 digit (maks 99). NGEBUT tidak mengubah angka ini: ESP32
-# menahan fase PREPARING (buzzer panjang) selama status NGEBUT, lalu countdown berjalan normal.
-PADAT_SEDANG_MIN    = 2    # kendaraan >= 2  → SEDANG   (0-1 = SEPI)
-PADAT_PADAT_MIN     = 4    # kendaraan >= 4  → PADAT
-TIMER_SEPI          = 15   # detik
-TIMER_SEDANG        = 20
-TIMER_PADAT         = 25
-KEPADATAN_JENDELA_S = 3.0  # kepadatan = nilai TERBESAR dalam 3 detik terakhir (meredam kedip deteksi)
+# Panjang countdown penyeberang (detik) dikirim ke ESP32 lewat jalan/status; ESP32 menampilkannya di
+# 7-segment 2 digit (maks 99). NGEBUT tidak mengubah angka ini: ESP32 menahan fase PREPARING
+# (buzzer panjang) selama status NGEBUT, lalu countdown berjalan normal.
+# Durasi = kondisi live, diskalakan terhadap data_rekaman (pola_lalu_lintas.py):
+#   k_live = max(rata-rata JENDELA_PENDEK_S, rata-rata JENDELA_PANJANG_S) jumlah kendaraan di jalur
+#   p      = persentil k_live di antara semua menit rekaman (0 = paling sepi, 1 = paling ramai)
+#   timer  = TIMER_MIN + p · (TIMER_MAX − TIMER_MIN)
+# Pola jam hanya cadangan selama data live < JENDELA_PENDEK_S (baru nyala / kamera baru tersambung).
+# Belum ada rekaman → TIMER_MIN (= durasi bawaan ESP saat data CV hilang).
+TIMER_MIN           = 15   # detik, pagar keselamatan bawah (jalan paling sepi menurut data)
+TIMER_MAX           = 25   # detik, pagar keselamatan atas (jalan paling ramai menurut data)
+JENDELA_PENDEK_S    = 15.0 # rata-rata 15 s: durasi NAIK CEPAT saat jalan mendadak ramai
+JENDELA_PANJANG_S   = 60.0 # rata-rata 60 s: durasi TURUN PELAN saat kembali sepi
+                           # (60 s = besaran yang sama dengan kepadatan_rata per menit di rekaman)
+KEPADATAN_JENDELA_S = 3.0  # jumlah kendaraan yang DITAMPILKAN/dikirim = terbesar dalam 3 s terakhir
 
 # =================== 6. STRUKTUR DATA ===================
 track_data = {}
@@ -345,8 +356,14 @@ REKAM_DATA = True  # catat CSV ke data_rekaman/ (perekam_data.py) untuk analisis
 NGEBUT_DEBOUNCE_FRAMES = 8
 ngebut_counter         = 0
 
-riwayat_padat   = deque()  # (waktu, jumlah kendaraan) untuk kepadatan yang dihaluskan
+riwayat_padat   = deque()  # (waktu, jumlah kendaraan) untuk kepadatan yang dihaluskan (tampilan)
+kepadatan_live_rata = KepadatanLive(JENDELA_PENDEK_S, JENDELA_PANJANG_S)  # dasar durasi
 terakhir_publish = 0.0
+
+# Model pola lalu lintas dari data_rekaman (dibangun ulang setiap program dijalankan)
+pola = PolaLaluLintas(area=spesifikasi_area_kepadatan(
+    BATAS_JAUH_KEPADATAN_FRAC, BATAS_LUAR_JALUR, KALIBRASI_TITIK, KALIBRASI_UKURAN_FRAME))
+pola.simpan(aktifkan=True)  # profil dan rekaman dikelompokkan menurut area hitung
 
 # Simulasi countdown lokal (tombol SPASI) hanya untuk melihat angka di layar laptop;
 # countdown sebenarnya jalan di ESP32.
@@ -357,6 +374,11 @@ last_tick_time    = 0.0
 # Variabel kalkulasi real-time FPS
 prev_frame_time = 0
 new_frame_time  = 0
+
+
+def dalam_area_kepadatan(y_kontak_frame, tinggi_frame, batas_jauh_fraksi):
+    """Area hitung kepadatan sesudah filter jalur; koordinat pada frame asli."""
+    return y_kontak_frame >= tinggi_frame * batas_jauh_fraksi
 
 
 def kecepatan_regresi(riwayat):
@@ -385,10 +407,10 @@ def membahayakan(kecepatan_kmh, mendekat, pos_y):
 # Nilai di bawah bisa diubah di halaman ADMIN (tombol A) dan dibaca ulang tiap frame.
 layar = LayarBesar(pengaturan={
     "batas_kecepatan": SPEED_THRESHOLD_KMH,
-    "padat_sedang"   : PADAT_SEDANG_MIN,
-    "padat_padat"    : PADAT_PADAT_MIN,
+    "timer_min"      : TIMER_MIN,
+    "timer_max"      : TIMER_MAX,
 })
-perekam = PerekamData(is_live) if REKAM_DATA else None
+perekam = PerekamData(is_live, folder_data=pola.folder, area_id=pola.area_id) if REKAM_DATA else None
 
 # =================== 7. LOOP UTAMA ===================
 terakhir_frame = time.time()
@@ -414,8 +436,8 @@ while True:
 
     # Ambang dari halaman ADMIN: perubahan langsung berlaku di frame ini, model tetap berjalan
     SPEED_THRESHOLD_KMH = layar.pengaturan["batas_kecepatan"]
-    PADAT_SEDANG_MIN    = layar.pengaturan["padat_sedang"]
-    PADAT_PADAT_MIN     = layar.pengaturan["padat_padat"]
+    TIMER_MIN           = layar.pengaturan["timer_min"]
+    TIMER_MAX           = layar.pengaturan["timer_max"]
 
     # ---- ROI (Region of Interest) ----
     h_orig, w_orig = original_frame.shape[:2]
@@ -469,10 +491,12 @@ while True:
             # Di luar jalur yang dikalibrasi (parkir di jalan sebelah, trotoar) → abaikan
             if not (-BATAS_LUAR_JALUR <= pos_x <= 1 + BATAS_LUAR_JALUR):
                 continue
-            kepadatan += 1
-
             cx, cy, bw, bh = (float(v) for v in box)
             bottom_y = cy + (bh / 2)
+            # Area hitung dibatasi sebelum persimpangan jauh. Track di luar area ini
+            # tetap diproses untuk kecepatan dan NGEBUT; jangan memakai continue.
+            if dalam_area_kepadatan(bottom_y + roi_top, h_orig, BATAS_JAUH_KEPADATAN_FRAC):
+                kepadatan += 1
 
             td = track_data.get(track_id)
             if td is None or td["epoch"] != epoch:
@@ -521,7 +545,7 @@ while True:
             if kecepatan_kmh is not None:
                 kecepatan_tertinggi = max(kecepatan_tertinggi or 0, kecepatan_kmh)
 
-            # Merah = BAHAYA, oranye = ngebut tapi masih sempat berhenti / sudah lewat, hijau = normal
+            # Merah = memenuhi kriteria NGEBUT; oranye = hanya melampaui ambang; hijau = normal
             if kecepatan_kmh is None:
                 color, spd_label = (150, 150, 150), "mengukur..."
             else:
@@ -534,11 +558,11 @@ while True:
             cv2.putText(frame, f"ID:{track_id} {model.names[cls]} | {spd_label}",
                         (x1, y1 - 8), cv2.FONT_HERSHEY_SIMPLEX, 0.45, color, 1)
 
-            if is_ngebut:
-                cv2.putText(frame, "BAHAYA!" if is_bahaya else "NGEBUT", (x1, y1 - 24),
+            if is_bahaya:
+                cv2.putText(frame, "NGEBUT", (x1, y1 - 24),
                             cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 2)
 
-    # ---- Debounce status yang dikirim ke ESP: hanya kendaraan BAHAYA, bukan semua yang ngebut ----
+    # ---- Debounce NGEBUT: syarat kecepatan, arah mendekat, dan zona jarak henti ----
     ngebut_counter = min(ngebut_counter + 2, NGEBUT_DEBOUNCE_FRAMES + 2) if ada_bahaya \
                      else max(ngebut_counter - 1, 0)
     status_jalan   = "NGEBUT" if ngebut_counter >= NGEBUT_DEBOUNCE_FRAMES else "AMAN"
@@ -551,12 +575,13 @@ while True:
         riwayat_padat.popleft()
     kepadatan_halus = max(k for _, k in riwayat_padat)
 
-    if kepadatan_halus >= PADAT_PADAT_MIN:
-        kategori, target_timer = "PADAT", TIMER_PADAT
-    elif kepadatan_halus >= PADAT_SEDANG_MIN:
-        kategori, target_timer = "SEDANG", TIMER_SEDANG
-    else:
-        kategori, target_timer = "SEPI", TIMER_SEPI
+    kepadatan_live, live_cukup = kepadatan_live_rata.tambah(now, kepadatan)
+
+    # Pola jam (cadangan saat data live belum cukup) hanya untuk kamera live:
+    # jam pada file video bukan jam kejadian sebenarnya
+    keputusan    = pola.putuskan(kepadatan_live, now if is_live else None, TIMER_MIN, TIMER_MAX, live_cukup)
+    kategori     = keputusan["kategori"]   # label tampilan saja (relatif terhadap data lokasi)
+    target_timer = keputusan["timer"]
 
     # =========================================================
     # 8.5 SIMULASI COUNTDOWN LOKAL (tombol SPASI)
@@ -642,8 +667,10 @@ while True:
     # frame = potongan (view) dari original_frame, jadi semua anotasi di atas ikut ada di original_frame
     key = layar.tampilkan(original_frame, {
         "kendaraan"      : kepadatan_halus,  # hanya ditampilkan di halaman ADMIN
+        "kepadatan_live" : kepadatan_live,   # max(rata-rata 15 s, 60 s), dasar durasi
         "kategori"       : kategori,
-        "status"         : status_jalan,     # NGEBUT di sini = BAHAYA (lihat Y_ZEBRA_M)
+        "keputusan"      : keputusan,        # p, p_live, p_pola, dasar ("pola jam"/"kondisi live"/...)
+        "status"         : status_jalan,     # NGEBUT = kriteria kecepatan, arah, dan jarak henti setelah debounce
         "ada_ngebut"     : ada_ngebut,       # ada kendaraan > batas, berbahaya atau tidak
         "timer"          : target_timer,
         "kecepatan_maks" : kecepatan_tertinggi,

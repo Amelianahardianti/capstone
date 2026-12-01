@@ -2,6 +2,7 @@ import os
 import csv
 import time
 import threading
+import uuid
 from collections import Counter
 
 import paho.mqtt.client as mqtt
@@ -37,15 +38,21 @@ def jam(t):
 
 
 class PerekamData:
-    def __init__(self, live, broker="127.0.0.1", port=1883):
+    def __init__(self, live, broker="127.0.0.1", port=1883, folder_data=None, area_id=None):
         self.awalan = "" if live else "video_"
+        self.folder_data = folder_data or DIR_DATA
+        self.area_id = area_id
+        self.id_sesi = uuid.uuid4().hex
+        self.kolom = {key: list(value) for key, value in KOLOM.items()}
+        if self.area_id:
+            self.kolom["menit"] += ["area_id", "id_sesi", "cakupan_s", "sumber"]
         self.lock = threading.Lock()  # file ditulis dari loop CV dan dari thread MQTT
         self.file = {}                # jenis → (tanggal, file, csv.writer)
         self._reset_menit(None)
 
-        os.makedirs(DIR_DATA, exist_ok=True)
-        if not os.path.exists(os.path.join(DIR_DATA, ".gitignore")):
-            with open(os.path.join(DIR_DATA, ".gitignore"), "w") as f:
+        os.makedirs(self.folder_data, exist_ok=True)
+        if not os.path.exists(os.path.join(self.folder_data, ".gitignore")):
+            with open(os.path.join(self.folder_data, ".gitignore"), "w") as f:
                 f.write("*\n")  # data rekaman tidak ikut ter-commit
 
         if hasattr(mqtt, "CallbackAPIVersion"):  # paho-mqtt >= 2.0
@@ -56,7 +63,7 @@ class PerekamData:
         self.client.on_message = self._on_message
         self.client.connect_async(broker, port, 60)
         self.client.loop_start()
-        print(f"[REKAM] Data disimpan ke {DIR_DATA}" + (" (awalan video_)" if self.awalan else ""))
+        print(f"[REKAM] Data disimpan ke {self.folder_data}" + (" (awalan video_)" if self.awalan else ""))
 
     # ---------------- Penulisan CSV ----------------
     def _tulis(self, jenis, t, baris):
@@ -67,12 +74,12 @@ class PerekamData:
             if lama is None or lama[0] != tanggal:
                 if lama:
                     lama[1].close()
-                path = os.path.join(DIR_DATA, f"{self.awalan}{tanggal}_{jenis}.csv")
+                path = os.path.join(self.folder_data, f"{self.awalan}{tanggal}_{jenis}.csv")
                 baru = not os.path.exists(path)
                 f = open(path, "a", newline="", encoding="utf-8-sig")
                 w = csv.writer(f)
                 if baru:
-                    w.writerow(KOLOM[jenis])
+                    w.writerow(self.kolom[jenis])
                 self.file[jenis] = lama = (tanggal, f, w)
             lama[2].writerow(baris)
             lama[1].flush()
@@ -91,7 +98,8 @@ class PerekamData:
     def _reset_menit(self, menit):
         self.menit = menit
         self.akum = {"frame": 0, "fps": 0, "baru": 0, "padat_total": 0, "padat_maks": 0, "id_ngebut": set(),
-                     "frame_ngebut": 0, "batas": None, "kategori": Counter(), "timer": Counter()}
+                     "frame_ngebut": 0, "batas": None, "kategori": Counter(), "timer": Counter(),
+                     "t_awal": None, "t_akhir": None}
 
     def _cek_menit(self, now):
         menit = time.strftime("%Y-%m-%d %H:%M", time.localtime(now))
@@ -104,11 +112,15 @@ class PerekamData:
         if self.menit is None or a["frame"] == 0:
             return
         t = time.mktime(time.strptime(self.menit, "%Y-%m-%d %H:%M"))
-        self._tulis("menit", t, [
+        row = [
             self.menit, HARI[time.localtime(t).tm_wday], a["frame"], round(a["fps"] / a["frame"], 1), a["baru"],
-            round(a["padat_total"] / a["frame"], 2), a["padat_maks"], len(a["id_ngebut"]),
+            round(a["padat_total"] / a["frame"], 6 if self.area_id else 2), a["padat_maks"], len(a["id_ngebut"]),
             round(100 * a["frame_ngebut"] / a["frame"], 1), a["batas"],
-            a["kategori"].most_common(1)[0][0], a["timer"].most_common(1)[0][0]])
+            a["kategori"].most_common(1)[0][0], a["timer"].most_common(1)[0][0]]
+        if self.area_id:
+            row += [self.area_id, self.id_sesi, round(a["t_akhir"] - a["t_awal"], 3),
+                    "rekaman live" if not self.awalan else "pemutaran video"]
+        self._tulis("menit", t, row)
 
     def kendaraan_baru(self, now):
         """Dipanggil sekali per track baru (jumlah kendaraan yang masuk jalur per menit)."""
@@ -118,6 +130,9 @@ class PerekamData:
     def frame(self, now, kepadatan, id_ngebut, status, kategori, timer, batas, fps):
         self._cek_menit(now)
         a = self.akum
+        if a["t_awal"] is None:
+            a["t_awal"] = now
+        a["t_akhir"] = now
         a["frame"] += 1
         a["fps"] += fps
         a["padat_total"] += kepadatan
